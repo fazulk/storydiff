@@ -1,0 +1,28 @@
+[package]
+name = "storydiff-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+storydiff-core.workspace = true
+storydiff-image.workspace = true
+storydiff-store.workspace = true
+storydiff-capture.workspace = true
+tokio.workspace = true
+rayon.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+ulid.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+globset.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true

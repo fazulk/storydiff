@@ -1,0 +1,54 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/storydiff-core",
+    "crates/storydiff-image",
+    "crates/storydiff-store",
+    "crates/storydiff-capture",
+    "crates/storydiff-engine",
+    "crates/storydiff-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/storydiff/storydiff"
+
+[workspace.dependencies]
+storydiff-core = { path = "crates/storydiff-core" }
+storydiff-image = { path = "crates/storydiff-image" }
+storydiff-store = { path = "crates/storydiff-store" }
+storydiff-capture = { path = "crates/storydiff-capture" }
+storydiff-engine = { path = "crates/storydiff-engine" }
+
+async-trait = "0.1"
+axum = "0.8"
+base64 = "0.22"
+blake3 = "1"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+globset = "0.4"
+png = "0.18"
+proptest = "1"
+rayon = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.30"
+tower-http = { version = "0.6", features = ["fs"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ulid = { version = "1", features = ["serde"] }
+url = { version = "2", features = ["serde"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
