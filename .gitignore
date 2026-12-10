@@ -1,0 +1,6 @@
+/target
+.storydiff/
+.audit/
+node_modules/
+storybook-static/
+.DS_Store
