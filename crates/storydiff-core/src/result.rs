@@ -121,14 +121,22 @@ impl Verdict {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SnapshotResult {
     pub key: SnapshotKey,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub name: String,
     pub import_path: String,
     pub verdict: Verdict,
     pub baseline: Option<ImageRef>,
     pub head: Option<ImageRef>,
     #[serde(default)]
+    pub ignore_rects: Vec<Rect>,
+    #[serde(default)]
     pub hot_mismatch: bool,
     #[serde(default)]
     pub unstable: bool,
+    #[serde(default)]
+    pub truncated: bool,
     pub capture_ms: u32,
 }
 

@@ -40,8 +40,19 @@ pub struct StorybookInfo {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AcceptPolicy {
+    pub auto_accept_changed: bool,
     pub auto_accept_new: bool,
     pub auto_accept_removed: bool,
+}
+
+impl AcceptPolicy {
+    pub const fn auto_all() -> Self {
+        Self {
+            auto_accept_changed: true,
+            auto_accept_new: true,
+            auto_accept_removed: true,
+        }
+    }
 }
 
 /// `builds/<id>/header.json`, written once when a build starts.

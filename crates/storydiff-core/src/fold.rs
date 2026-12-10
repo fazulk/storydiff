@@ -8,6 +8,7 @@ use crate::review::{BuildStatus, Decision, EffectiveDecision, ExitCode, ReviewEv
 
 fn initial_decision(row: &SnapshotResult, policy: AcceptPolicy) -> EffectiveDecision {
     let auto = match row.verdict {
+        Verdict::Changed(_) => policy.auto_accept_changed,
         Verdict::New => policy.auto_accept_new,
         Verdict::Removed => policy.auto_accept_removed,
         _ => false,
@@ -201,12 +202,16 @@ mod tests {
         };
         SnapshotResult {
             key: key(story),
+            title: "Example".into(),
+            name: "Default".into(),
             import_path: "./x.stories.ts".into(),
             verdict,
             baseline,
             head,
+            ignore_rects: Vec::new(),
             hot_mismatch: false,
             unstable: false,
+            truncated: false,
             capture_ms: 10,
         }
     }
@@ -243,6 +248,7 @@ mod tests {
     }
 
     const NO_AUTO: AcceptPolicy = AcceptPolicy {
+        auto_accept_changed: false,
         auto_accept_new: false,
         auto_accept_removed: false,
     };
@@ -384,6 +390,7 @@ mod tests {
     #[test]
     fn auto_accept_policy_and_reset() {
         let policy = AcceptPolicy {
+            auto_accept_changed: false,
             auto_accept_new: true,
             auto_accept_removed: true,
         };
@@ -410,6 +417,14 @@ mod tests {
         assert_eq!(
             effective_decision(&changed, &[], policy),
             EffectiveDecision::Pending
+        );
+        assert_eq!(
+            effective_decision(&changed, &[], AcceptPolicy::auto_all()),
+            EffectiveDecision::Accepted
+        );
+        assert_eq!(
+            effective_image(&changed, &[], AcceptPolicy::auto_all()),
+            Some(image(2))
         );
     }
 
