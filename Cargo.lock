@@ -1606,6 +1606,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "clap",
+ "rayon",
  "serde",
  "serde_json",
  "storydiff-capture",
@@ -1613,6 +1614,7 @@ dependencies = [
  "storydiff-engine",
  "storydiff-image",
  "storydiff-store",
+ "tempfile",
  "thiserror",
  "tokio",
  "tracing",
@@ -1637,8 +1639,10 @@ dependencies = [
 name = "storydiff-engine"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "bytes",
  "chrono",
+ "futures-util",
  "globset",
  "rayon",
  "serde",
