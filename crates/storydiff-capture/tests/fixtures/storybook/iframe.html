@@ -1,0 +1,113 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>fake storybook preview</title>
+<style>
+  body { margin: 0; font: 16px sans-serif; }
+  .theme-dark { background: #222; color: #eee; }
+  .theme-light { background: #fff; color: #111; }
+  .story { width: 100%; height: 100vh; padding: 16px; box-sizing: border-box; }
+  .spinner { width: 40px; height: 40px; border: 4px solid #36c; border-right-color: transparent; border-radius: 50%; animation: spin 0.7s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .fade { display: inline-block; padding: 8px; background: #fc0; animation: fade 0.4s ease-out both; }
+  @keyframes fade { from { opacity: 0; transform: translateX(-40px); } to { opacity: 0.8; transform: translateX(20px); } }
+</style>
+</head>
+<body>
+<div id="storybook-root"></div>
+<script>
+(() => {
+  const EVENTS = {
+    STORY_RENDERED: 'storyRendered', STORY_FINISHED: 'storyFinished', STORY_THREW_EXCEPTION: 'storyThrewException',
+    STORY_MISSING: 'storyMissing', STORY_UNCHANGED: 'storyUnchanged', SET_CURRENT_STORY: 'setCurrentStory',
+    FORCE_REMOUNT: 'forceRemount', UPDATE_GLOBALS: 'updateGlobals', GLOBALS_UPDATED: 'globalsUpdated', SET_GLOBALS: 'setGlobals',
+  };
+  window.__STORYBOOK_MODULE_CORE_EVENTS__ = { ...EVENTS, default: EVENTS };
+
+  const listeners = {};
+  const channel = {
+    on(name, fn) { (listeners[name] = listeners[name] || []).push(fn); },
+    off(name, fn) { listeners[name] = (listeners[name] || []).filter((f) => f !== fn); },
+    emit(name, ...args) { setTimeout(() => (listeners[name] || []).slice().forEach((fn) => fn(...args)), 0); },
+  };
+
+  const DOT = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><circle cx="12" cy="12" r="10" fill="#e91e63"/></svg>');
+  const stories = {
+    'example-button--primary': {
+      parameters: {
+        chromatic: { diffThreshold: 0.2, modes: { desktop: { viewport: 'desktop' }, dark: { theme: 'dark', disable: true } }, onRender: () => 1 },
+        viewport: { viewports: { desktop: { name: 'Desktop', styles: { width: '800px', height: '600px' } } } },
+        layout: 'fullscreen',
+      },
+      render: () => `<button>Primary</button> <img src="${DOT}" alt="dot"> <div class="spinner"></div> <span class="fade">fading</span>
+        <div data-chromatic="ignore" style="position:absolute;left:10px;top:20px;width:50px;height:30px;background:#c00"></div>`,
+    },
+    'example-button--secondary': {
+      parameters: { chromatic: { modes: { light: {}, dark: { theme: 'dark' } } } },
+      render: () => '<button>Secondary</button><p>Plain text paragraph.</p>',
+    },
+    'example-broken--throws': {
+      parameters: {},
+      render: () => { throw new Error('kaboom'); },
+    },
+  };
+  stories['example-button--primary'].parameters.circular = stories['example-button--primary'].parameters;
+
+  const initialGlobals = { theme: 'light' };
+  let globals = { ...initialGlobals };
+  let current = null;
+  let renderTimer = null;
+  const root = document.getElementById('storybook-root');
+
+  function render(storyId) {
+    current = storyId;
+    clearTimeout(renderTimer);
+    renderTimer = setTimeout(() => {
+      const story = stories[storyId];
+      if (!story) return channel.emit(EVENTS.STORY_MISSING, storyId);
+      try {
+        root.innerHTML = `<div class="story theme-${globals.theme}">${story.render()}</div>`;
+      } catch (error) {
+        root.innerHTML = '';
+        return channel.emit(EVENTS.STORY_THREW_EXCEPTION, { name: error.name, message: error.message, stack: error.stack });
+      }
+      channel.emit(EVENTS.STORY_RENDERED, storyId);
+      setTimeout(() => channel.emit(EVENTS.STORY_FINISHED, { storyId, status: 'success', reporters: [] }), 10);
+    }, 30);
+  }
+
+  channel.on(EVENTS.SET_CURRENT_STORY, ({ storyId }) => {
+    if (storyId === current) return channel.emit(EVENTS.STORY_UNCHANGED, storyId);
+    render(storyId);
+  });
+  channel.on(EVENTS.FORCE_REMOUNT, ({ storyId }) => render(storyId));
+  channel.on(EVENTS.UPDATE_GLOBALS, ({ globals: next }) => {
+    globals = { ...globals, ...next };
+    channel.emit(EVENTS.GLOBALS_UPDATED, { globals });
+    if (current) render(current);
+  });
+
+  const params = new URLSearchParams(location.search);
+  for (const pair of (params.get('globals') || '').split(';').filter(Boolean)) {
+    const [key, value] = pair.split(':');
+    globals[key] = value;
+  }
+
+  window.__STORYBOOK_ADDONS_CHANNEL__ = channel;
+  channel.emit(EVENTS.SET_GLOBALS, { globals: { ...globals } });
+  setTimeout(() => {
+    window.__STORYBOOK_PREVIEW__ = {
+      ready: () => Promise.resolve(),
+      loadStory: async ({ storyId }) => {
+        if (!stories[storyId]) throw new Error(`missing ${storyId}`);
+        return { id: storyId, parameters: stories[storyId].parameters };
+      },
+    };
+    const id = params.get('id');
+    if (id) render(id); else channel.emit(EVENTS.STORY_MISSING);
+  }, 5);
+})();
+</script>
+</body>
+</html>
