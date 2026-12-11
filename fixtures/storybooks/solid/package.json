@@ -1,0 +1,17 @@
+{
+  "name": "storydiff-fixture-solid",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build-storybook": "storybook build --quiet --output-dir storybook-static"
+  },
+  "dependencies": {
+    "solid-js": "1.9.20"
+  },
+  "devDependencies": {
+    "storybook": "11.0.4",
+    "storybook-solidjs-vite": "11.0.1",
+    "vite": "8.4.2",
+    "vite-plugin-solid": "2.11.17"
+  }
+}
