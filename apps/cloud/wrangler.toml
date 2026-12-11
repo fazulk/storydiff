@@ -15,7 +15,7 @@ bucket_name = "storydiff-demo"
 [[d1_databases]]
 binding = "DB"
 database_name = "storydiff-cloud"
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "4605902c-1171-45bb-9582-4b249d41590a"
 migrations_dir = "migrations"
 
 [vars]
