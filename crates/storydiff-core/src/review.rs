@@ -62,6 +62,19 @@ pub enum BuildStatus {
     Rejected,
 }
 
+impl BuildStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Incomplete => "incomplete",
+            Self::Failed => "failed",
+            Self::Passed => "passed",
+            Self::Pending => "pending",
+            Self::Accepted => "accepted",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EffectiveDecision {
@@ -86,6 +99,14 @@ mod tests {
     use super::*;
     use crate::id::Digest;
     use ulid::Ulid;
+
+    #[test]
+    fn status_names_match_their_json() {
+        use BuildStatus::*;
+        for status in [Incomplete, Failed, Passed, Pending, Accepted, Rejected] {
+            assert_eq!(serde_json::to_value(status).unwrap(), status.as_str());
+        }
+    }
 
     #[test]
     fn review_event_round_trips() {

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::id::{Browser, CompareConfigHash, ModeName, SnapshotKey};
-use crate::result::DiffStats;
+use crate::result::{DiffStats, Rect};
 use crate::storybook::StoryEntry;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -96,8 +96,8 @@ pub enum ColorMetric {
 pub struct DiffOptions {
     pub threshold: f64,
     pub include_aa: bool,
-    pub max_diff_pixels: u64,
-    pub max_diff_ratio: f64,
+    pub max_diff_pixels: Option<u64>,
+    pub max_diff_ratio: Option<f64>,
     pub metric: ColorMetric,
 }
 
@@ -106,8 +106,8 @@ impl Default for DiffOptions {
         Self {
             threshold: 0.063,
             include_aa: false,
-            max_diff_pixels: 0,
-            max_diff_ratio: 0.0,
+            max_diff_pixels: None,
+            max_diff_ratio: None,
             metric: ColorMetric::Yiq,
         }
     }
@@ -121,10 +121,11 @@ pub enum ConfigError {
 
 impl DiffOptions {
     pub fn validate(&self) -> Result<(), ConfigError> {
-        for (field, value) in [
-            ("threshold", self.threshold),
-            ("max_diff_ratio", self.max_diff_ratio),
-        ] {
+        let limits = [
+            Some(("threshold", self.threshold)),
+            self.max_diff_ratio.map(|r| ("max_diff_ratio", r)),
+        ];
+        for (field, value) in limits.into_iter().flatten() {
             if !(0.0..=1.0).contains(&value) {
                 return Err(ConfigError::OutOfRange { field, value });
             }
@@ -142,18 +143,48 @@ impl DiffOptions {
         hasher.update(b"sdcfg1");
         hasher.update(&canonical(self.threshold));
         hasher.update(&[u8::from(self.include_aa), metric]);
-        hasher.update(&self.max_diff_pixels.to_le_bytes());
-        hasher.update(&canonical(self.max_diff_ratio));
-        let mut out = [0u8; 16];
-        out.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
-        CompareConfigHash::from_bytes(out)
+        hasher.update(&[u8::from(self.max_diff_pixels.is_some())]);
+        hasher.update(&self.max_diff_pixels.unwrap_or(0).to_le_bytes());
+        hasher.update(&[u8::from(self.max_diff_ratio.is_some())]);
+        hasher.update(&canonical(self.max_diff_ratio.unwrap_or(0.0)));
+        truncated(&hasher)
     }
 
-    pub fn tolerates(&self, stats: &DiffStats) -> bool {
-        !stats.size_changed
-            && stats.diff_pixels <= self.max_diff_pixels
-            && stats.diff_ratio <= self.max_diff_ratio
+    /// The diff cache key: the options alone, or the options plus the ignore rects that shaped
+    /// the result, so a cached diff is never reused under different ignore rects.
+    pub fn cache_key(&self, ignore_rects: &[Rect]) -> CompareConfigHash {
+        let options = self.config_hash();
+        if ignore_rects.is_empty() {
+            return options;
+        }
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"sdcfg-ignore1");
+        hasher.update(options.as_bytes());
+        for r in ignore_rects {
+            for v in [r.x, r.y, r.width, r.height] {
+                hasher.update(&v.to_le_bytes());
+            }
+        }
+        truncated(&hasher)
     }
+
+    /// Like Playwright's `maxDiffPixels` and `maxDiffPixelRatio`: every limit that is set must
+    /// hold, and with no limit set any changed pixel counts.
+    pub fn tolerates(&self, stats: &DiffStats) -> bool {
+        let pixels = self.max_diff_pixels.map(|max| stats.diff_pixels <= max);
+        let ratio = self.max_diff_ratio.map(|max| stats.diff_ratio <= max);
+        !stats.size_changed
+            && match (pixels, ratio) {
+                (None, None) => stats.diff_pixels == 0,
+                (pixels, ratio) => pixels.unwrap_or(true) && ratio.unwrap_or(true),
+            }
+    }
+}
+
+fn truncated(hasher: &blake3::Hasher) -> CompareConfigHash {
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+    CompareConfigHash::from_bytes(out)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -226,7 +257,7 @@ mod tests {
         let d = DiffOptions::default();
         assert_eq!(d.threshold, 0.063);
         assert!(!d.include_aa);
-        assert_eq!((d.max_diff_pixels, d.max_diff_ratio), (0, 0.0));
+        assert_eq!((d.max_diff_pixels, d.max_diff_ratio), (None, None));
         assert!(d.validate().is_ok());
         assert!(
             DiffOptions {
@@ -238,7 +269,7 @@ mod tests {
         );
         assert!(
             DiffOptions {
-                max_diff_ratio: f64::NAN,
+                max_diff_ratio: Some(f64::NAN),
                 ..d
             }
             .validate()
@@ -250,14 +281,19 @@ mod tests {
     fn config_hash_is_deterministic_and_sensitive() {
         let base = DiffOptions::default();
         assert_eq!(base.config_hash(), DiffOptions::default().config_hash());
+        let zero = DiffOptions {
+            max_diff_ratio: Some(0.0),
+            ..base
+        };
         assert_eq!(
-            base.config_hash(),
+            zero.config_hash(),
             DiffOptions {
-                max_diff_ratio: -0.0,
+                max_diff_ratio: Some(-0.0),
                 ..base
             }
             .config_hash()
         );
+        assert_ne!(base.config_hash(), zero.config_hash());
         let variants = [
             DiffOptions {
                 threshold: 0.1,
@@ -268,11 +304,11 @@ mod tests {
                 ..base
             },
             DiffOptions {
-                max_diff_pixels: 1,
+                max_diff_pixels: Some(1),
                 ..base
             },
             DiffOptions {
-                max_diff_ratio: 0.01,
+                max_diff_ratio: Some(0.01),
                 ..base
             },
         ];
@@ -282,6 +318,23 @@ mod tests {
         hashes.dedup();
         assert_eq!(hashes.len(), variants.len() + 1);
         assert_eq!(base.config_hash().to_string().len(), 32);
+    }
+
+    #[test]
+    fn cache_key_depends_on_ignore_rects() {
+        let opts = DiffOptions::default();
+        let rect = Rect {
+            x: 1,
+            y: 2,
+            width: 3,
+            height: 4,
+        };
+        assert_eq!(opts.cache_key(&[]), opts.config_hash());
+        assert_ne!(opts.cache_key(&[rect]), opts.config_hash());
+        assert_ne!(
+            opts.cache_key(&[rect]),
+            opts.cache_key(&[Rect { x: 2, ..rect }])
+        );
     }
 
     #[test]

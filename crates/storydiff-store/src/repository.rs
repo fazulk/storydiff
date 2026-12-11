@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use storydiff_core::{
     BlobId, BuildHeader, BuildId, BuildStatus, BuildSummary, CompareConfigHash, DiffRecord, Digest,
-    EnvFingerprint, EventId, GitInfo, ImageRef, PixelHash, ReviewEvent, SCHEMA_VERSION,
+    EnvFingerprint, EventId, GitInfo, ImageRef, PixelHash, Rect, ReviewEvent, SCHEMA_VERSION,
     ShardResult, SnapshotKey, SnapshotResult, StoreMeta, build_status, compute_summary,
     effective_image,
 };
@@ -91,6 +91,8 @@ pub struct BaselineView {
     pub build: BuildId,
     pub env: EnvFingerprint,
     pub images: BTreeMap<SnapshotKey, ImageRef>,
+    /// Ignore rects captured with each baseline image, when the baseline build captured it.
+    pub ignore_rects: BTreeMap<SnapshotKey, Vec<Rect>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -331,17 +333,23 @@ impl Store {
             return Err(StoreError::IncompleteBuild(id));
         }
         let policy = build.header.accept_policy;
-        let images = build
-            .rows
-            .iter()
-            .filter_map(|row| {
-                effective_image(row, &build.reviews, policy).map(|img| (row.key.clone(), img))
-            })
-            .collect();
+        let mut images = BTreeMap::new();
+        let mut ignore_rects = BTreeMap::new();
+        for row in &build.rows {
+            let Some(img) = effective_image(row, &build.reviews, policy) else {
+                continue;
+            };
+            let captured_here = row.head.is_some_and(|head| head.pixels == img.pixels);
+            if captured_here && !row.ignore_rects.is_empty() {
+                ignore_rects.insert(row.key.clone(), row.ignore_rects.clone());
+            }
+            images.insert(row.key.clone(), img);
+        }
         Ok(Some(BaselineView {
             build: id,
             env: build.header.env,
             images,
+            ignore_rects,
         }))
     }
 

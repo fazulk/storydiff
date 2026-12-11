@@ -114,10 +114,23 @@ pub fn build_status(
     events: &[ReviewEvent],
     policy: AcceptPolicy,
 ) -> BuildStatus {
-    if !summary.is_complete() {
-        return BuildStatus::Incomplete;
+    if summary.is_complete() {
+        rows_status(rows, events, policy)
+    } else {
+        BuildStatus::Incomplete
     }
-    if summary.counts.errored > 0 {
+}
+
+/// The status of a set of rows taken as a complete build.
+pub fn rows_status(
+    rows: &[SnapshotResult],
+    events: &[ReviewEvent],
+    policy: AcceptPolicy,
+) -> BuildStatus {
+    if rows
+        .iter()
+        .any(|r| matches!(r.verdict, Verdict::Errored(_)))
+    {
         return BuildStatus::Failed;
     }
     let decisions: Vec<EffectiveDecision> = rows
@@ -450,6 +463,7 @@ mod tests {
             shard_count,
             diff: DiffOptions::default(),
             accept_policy: AcceptPolicy::default(),
+            filter: Default::default(),
         }
     }
 

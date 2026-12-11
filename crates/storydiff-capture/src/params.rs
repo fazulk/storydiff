@@ -86,7 +86,7 @@ pub fn resolve_plan(story: &StoryEntry, defaults: &RunDefaults, meta: &StoryMeta
         diff.include_aa = include_aa;
     }
     if let Some(max) = params.get("maxDiffPixels").and_then(Value::as_u64) {
-        diff.max_diff_pixels = max;
+        diff.max_diff_pixels = Some(max);
     }
 
     let media = media_from(&params, MediaEmulation::default());
@@ -334,7 +334,7 @@ mod tests {
         let spec = &plan.specs[0];
         assert_eq!(spec.diff.threshold, 0.05);
         assert!(spec.diff.include_aa);
-        assert_eq!(spec.diff.max_diff_pixels, 12);
+        assert_eq!(spec.diff.max_diff_pixels, Some(12));
         assert_eq!(spec.capture.delay_ms, 300);
         assert_eq!(spec.capture.timeout_ms, 4000);
         assert!(!spec.capture.pause_animation_at_end);

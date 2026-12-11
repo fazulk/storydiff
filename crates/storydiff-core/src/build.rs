@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::DiffOptions;
 use crate::id::{Browser, BuildId};
 use crate::result::SnapshotResult;
+use crate::storybook::FilterConfig;
 
 /// `store.json` at the store root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +69,9 @@ pub struct BuildHeader {
     pub shard_count: u32,
     pub diff: DiffOptions,
     pub accept_policy: AcceptPolicy,
+    /// Which stories the build covers; every shard of the build captures with this filter.
+    #[serde(default)]
+    pub filter: FilterConfig,
 }
 
 /// `builds/<id>/shards/<index>-of-<count>.json`.
@@ -143,6 +147,10 @@ mod tests {
             shard_count: 2,
             diff: DiffOptions::default(),
             accept_policy: AcceptPolicy::default(),
+            filter: FilterConfig {
+                skip: vec!["broken--*".into()],
+                ..Default::default()
+            },
         };
         let json = serde_json::to_value(&header).unwrap();
         assert_eq!(json["schema"], 1);

@@ -270,8 +270,8 @@ fn tier2_tolerates_small_changes_and_counts_sub_threshold() {
     set(&mut head, 6, 6, [250, 250, 250, 255]);
     let (base_png, head_png) = (png(&base, PngLevel::Fast), png(&head, PngLevel::Fast));
     let lenient = DiffOptions {
-        max_diff_pixels: 1,
-        max_diff_ratio: 0.5,
+        max_diff_pixels: Some(1),
+        max_diff_ratio: Some(0.5),
         ..opts()
     };
     let result = compare_png(

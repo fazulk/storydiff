@@ -98,6 +98,8 @@ pub struct DiffRecord {
 pub enum SkipReason {
     Disabled,
     ModeDisabled,
+    /// Left out of a partial run by `--only`, `--skip`, or tag filters; the baseline carries forward.
+    Filtered,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -232,12 +234,32 @@ mod tests {
     #[test]
     fn tolerance_respects_size_and_limits() {
         let opts = DiffOptions {
-            max_diff_pixels: 12,
-            max_diff_ratio: 0.001,
+            max_diff_pixels: Some(12),
+            max_diff_ratio: Some(0.001),
             ..DiffOptions::default()
         };
         assert!(opts.tolerates(&stats()));
         assert!(!DiffOptions::default().tolerates(&stats()));
+        let pixels_only = DiffOptions {
+            max_diff_pixels: Some(12),
+            ..DiffOptions::default()
+        };
+        assert!(pixels_only.tolerates(&stats()));
+        assert!(!pixels_only.tolerates(&DiffStats {
+            diff_pixels: 13,
+            ..stats()
+        }));
+        let ratio_only = DiffOptions {
+            max_diff_ratio: Some(0.001),
+            ..DiffOptions::default()
+        };
+        assert!(ratio_only.tolerates(&stats()));
+        let both_must_hold = DiffOptions {
+            max_diff_pixels: Some(11),
+            max_diff_ratio: Some(0.001),
+            ..DiffOptions::default()
+        };
+        assert!(!both_must_hold.tolerates(&stats()));
         assert!(!opts.tolerates(&DiffStats {
             size_changed: true,
             ..stats()

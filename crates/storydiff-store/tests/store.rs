@@ -45,6 +45,7 @@ fn header(id: BuildId, commit: &str, shard_count: u32) -> BuildHeader {
             auto_accept_new: true,
             ..AcceptPolicy::default()
         },
+        filter: Default::default(),
     }
 }
 
