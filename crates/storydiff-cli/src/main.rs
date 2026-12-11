@@ -636,10 +636,10 @@ async fn ci_github_cmd(args: CiGithubArgs) -> Result<(), Failure> {
                     )
                 })?;
             let valid_sha =
-                matches!(sha.len(), 7..=64) && sha.bytes().all(|b| b.is_ascii_hexdigit());
+                matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit());
             if !valid_sha {
                 return Err(Failure::usage(format!(
-                    "invalid commit SHA {sha:?}; expected a hex Git commit hash"
+                    "invalid commit SHA {sha:?}; expected a full 40- or 64-character hex Git commit hash"
                 )));
             }
             Ok(sha)

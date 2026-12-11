@@ -378,7 +378,11 @@ async fn read_body(key: &str, response: Response) -> Result<Bytes, StoreError> {
 async fn unexpected(key: &str, response: Response) -> StoreError {
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
-    let field = |tag| elements(&body, tag).next().and_then(unescape);
+    let field = |tag| {
+        elements_strict(&body, tag)
+            .and_then(|v| v.into_iter().next())
+            .and_then(unescape)
+    };
     let message = match (field("Code"), field("Message")) {
         (Some(code), Some(message)) => format!("{code}: {message}"),
         (Some(code), None) => code,
@@ -504,12 +508,27 @@ fn parse_list_page(xml: &str) -> Option<ListPage> {
         return None;
     }
     let body = &xml[start..end];
-    let keys = elements(body, "Key")
+    let raw_keys = elements_strict(body, "Key")?;
+    let keys = raw_keys
+        .into_iter()
         .map(unescape)
         .collect::<Option<Vec<_>>>()?;
-    let next = match elements(body, "IsTruncated").next()?.trim() {
+    let contents = elements_strict(body, "Contents")?;
+    if contents.len() != keys.len() {
+        return None;
+    }
+    let key_counts = elements_strict(body, "KeyCount")?;
+    if let Some(raw_count) = key_counts.first() {
+        let count: usize = raw_count.trim().parse().ok()?;
+        if count != keys.len() {
+            return None;
+        }
+    }
+    let truncated = elements_strict(body, "IsTruncated")?;
+    let next = match truncated.first()?.trim() {
         "true" => {
-            let token = unescape(elements(body, "NextContinuationToken").next()?)?;
+            let tokens = elements_strict(body, "NextContinuationToken")?;
+            let token = unescape(tokens.first()?)?;
             if token.is_empty() {
                 return None;
             }
@@ -522,16 +541,18 @@ fn parse_list_page(xml: &str) -> Option<ListPage> {
 }
 
 /// The raw text of every `<tag>…</tag>` element, in document order.
-fn elements<'a>(xml: &'a str, tag: &str) -> impl Iterator<Item = &'a str> {
+/// Returns `None` if an opening `<tag>` has no matching closing `</tag>`.
+fn elements_strict<'a>(xml: &'a str, tag: &str) -> Option<Vec<&'a str>> {
     let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
     let mut rest = xml;
-    std::iter::from_fn(move || {
-        let start = rest.find(&open)? + open.len();
+    let mut out = Vec::new();
+    while let Some(pos) = rest.find(&open) {
+        let start = pos + open.len();
         let len = rest[start..].find(&close)?;
-        let text = &rest[start..start + len];
+        out.push(&rest[start..start + len]);
         rest = &rest[start + len + close.len()..];
-        Some(text)
-    })
+    }
+    Some(out)
 }
 
 /// Decodes XML's predefined and numeric character references; `None` on a malformed one.
@@ -926,6 +947,16 @@ mod tests {
         assert!(
             parse_list_page(broken).is_none(),
             "truncated without a token"
+        );
+        let unclosed_key = "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>p/a</Contents></ListBucketResult>";
+        assert!(
+            parse_list_page(unclosed_key).is_none(),
+            "unclosed Key must be rejected"
+        );
+        let bad_count = "<ListBucketResult><KeyCount>2</KeyCount><IsTruncated>false</IsTruncated><Contents><Key>p/a</Key></Contents></ListBucketResult>";
+        assert!(
+            parse_list_page(bad_count).is_none(),
+            "mismatched KeyCount must be rejected"
         );
         assert!(parse_list_page("<html>oops</html>").is_none());
     }

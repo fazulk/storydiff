@@ -21,7 +21,7 @@ use storydiff_store::Store;
 const TOKEN: &str = "test-token-123";
 const PR: u32 = 7;
 const COMMENTS_PATH: &str = "/repos/o/r/issues/7/comments";
-const COMMIT: &str = "abc1234def5678";
+const COMMIT: &str = "abc1234def567800112233445566778899aabbcc";
 const DURATION_MS: u64 = 1234;
 
 fn stdout(out: &Output) -> String {
@@ -510,11 +510,12 @@ fn check_run_reports_the_build_conclusion() {
         calls[0].body.clone()
     };
 
+    let explicit_sha = "feedface00112233445566778899aabbccddeeff";
     let failing = check(
         "pending",
         &[
             "--sha",
-            "feedface",
+            explicit_sha,
             "--check-name",
             "visual",
             "--report-url",
@@ -522,7 +523,7 @@ fn check_run_reports_the_build_conclusion() {
         ],
     );
     assert_eq!(failing["name"], "visual");
-    assert_eq!(failing["head_sha"], "feedface");
+    assert_eq!(failing["head_sha"], explicit_sha);
     assert_eq!(failing["status"], "completed");
     assert_eq!(failing["conclusion"], "failure");
     assert_eq!(failing["details_url"], "https://example.test/report/");

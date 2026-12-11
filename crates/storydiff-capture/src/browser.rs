@@ -190,6 +190,19 @@ fn env_disables_sandbox(value: Option<&str>) -> bool {
     value.is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
+/// Returns true when Linux Chromium should get isolated HOME/XDG directories
+/// inside the temporary profile (in Docker or when HOME is unset, `/`, or missing).
+fn needs_isolated_linux_home(home: Option<&std::ffi::OsStr>, in_docker: bool) -> bool {
+    if in_docker {
+        return true;
+    }
+    match home {
+        None => true,
+        Some(h) if h.is_empty() || h == "/" => true,
+        Some(h) => !Path::new(h).is_dir(),
+    }
+}
+
 /// Prepares isolated HOME and XDG directories inside the temporary profile so
 /// Linux Chromium's crashpad handler works under arbitrary container UIDs (`--user uid:gid`).
 fn prepare_linux_env(profile: &Path) -> std::io::Result<[(&'static str, PathBuf); 3]> {
@@ -293,7 +306,12 @@ impl Browser {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-        if cfg!(target_os = "linux") {
+        if cfg!(target_os = "linux")
+            && needs_isolated_linux_home(
+                std::env::var_os("HOME").as_deref(),
+                Path::new("/.dockerenv").exists(),
+            )
+        {
             for (key, value) in prepare_linux_env(profile.path())? {
                 cmd.env(key, value);
             }
@@ -497,5 +515,18 @@ mod tests {
         assert_eq!(vars[2], ("XDG_CACHE_HOME", dir.path().join("xdg-cache")));
         assert!(vars[1].1.is_dir());
         assert!(vars[2].1.is_dir());
+        assert!(needs_isolated_linux_home(
+            Some(dir.path().as_os_str()),
+            true
+        ));
+        assert!(!needs_isolated_linux_home(
+            Some(dir.path().as_os_str()),
+            false
+        ));
+        assert!(needs_isolated_linux_home(None, false));
+        assert!(needs_isolated_linux_home(
+            Some(std::ffi::OsStr::new("/")),
+            false
+        ));
     }
 }
