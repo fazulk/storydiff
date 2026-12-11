@@ -10,6 +10,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   id_hash TEXT PRIMARY KEY,
   user_id INTEGER NOT NULL REFERENCES users(github_id) ON DELETE CASCADE,
   gh_token_enc TEXT NOT NULL,
+  gh_refresh_enc TEXT,
+  gh_token_expires_at INTEGER,
   expires_at INTEGER NOT NULL,
   created_at TEXT NOT NULL
 );
@@ -28,10 +30,12 @@ CREATE TABLE IF NOT EXISTS installations (
 
 CREATE TABLE IF NOT EXISTS projects (
   id TEXT PRIMARY KEY,
+  github_repo_id INTEGER NOT NULL UNIQUE,
   owner TEXT NOT NULL,
   name TEXT NOT NULL,
   full_name TEXT NOT NULL,
   is_private INTEGER NOT NULL DEFAULT 0,
+  visibility_checked_at INTEGER NOT NULL DEFAULT 0,
   default_branch TEXT NOT NULL DEFAULT 'main',
   installation_id INTEGER,
   storage_prefix TEXT NOT NULL UNIQUE,
@@ -58,9 +62,12 @@ CREATE TABLE IF NOT EXISTS builds (
   counts_json TEXT NOT NULL,
   duration_ms INTEGER,
   review_count INTEGER NOT NULL DEFAULT 0,
+  last_review_id TEXT NOT NULL DEFAULT '',
   complete INTEGER NOT NULL DEFAULT 0,
   check_run_id INTEGER,
   comment_id INTEGER,
+  github_sync_status TEXT,
+  github_sync_error TEXT,
   updated_at TEXT NOT NULL,
   PRIMARY KEY (project_id, build_id)
 );

@@ -276,10 +276,12 @@ export async function findRepoInstallationId(
 
 export interface RepoAccess {
   exists: boolean;
+  repoId: number | null;
   isPrivate: boolean;
   defaultBranch: string;
   canRead: boolean;
   canReview: boolean;
+  canManage: boolean;
   isAdmin: boolean;
 }
 
@@ -297,10 +299,12 @@ export async function checkUserRepoAccess(
   if (res.status === 404 || res.status === 403 || res.status === 401) {
     return {
       exists: false,
+      repoId: null,
       isPrivate: true,
       defaultBranch: "main",
       canRead: false,
       canReview: false,
+      canManage: false,
       isAdmin: false,
     };
   }
@@ -308,22 +312,80 @@ export async function checkUserRepoAccess(
     throw new Error(`GitHub repo check failed (${res.status})`);
   }
   const repo = (await res.json()) as {
+    id?: number;
     private?: boolean;
     default_branch?: string;
     permissions?: { pull?: boolean; push?: boolean; maintain?: boolean; admin?: boolean };
   };
   const p = repo.permissions ?? {};
   const isAdmin = Boolean(p.admin);
-  const canReview = Boolean(p.push || p.maintain || p.admin);
+  const canManage = Boolean(p.maintain || p.admin);
+  const canReview = Boolean(p.push || canManage);
   const canRead = !repo.private || Boolean(p.pull || canReview);
   return {
     exists: true,
+    repoId: typeof repo.id === "number" ? repo.id : null,
     isPrivate: Boolean(repo.private),
     defaultBranch: repo.default_branch || "main",
     canRead,
     canReview,
+    canManage,
     isAdmin,
   };
+}
+
+/**
+ * Live-verifies that a connected project is still genuinely public on GitHub and
+ * still matches its immutable `github_repo_id`. Fails closed on any lookup error,
+ * privacy change, or repository ID mismatch.
+ */
+export async function verifyProjectIsPublic(
+  env: CloudEnv,
+  project: ProjectRow,
+): Promise<boolean> {
+  if (project.is_private !== 0) return false;
+  const base = apiBaseOf(env);
+  let headers: Record<string, string> = {
+    Accept: "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+    "User-Agent": "storydiff-cloud/0.3.0",
+  };
+  if (project.installation_id && env.GITHUB_APP_ID && env.GITHUB_APP_PRIVATE_KEY) {
+    try {
+      const tok = await getInstallationToken(env, project.installation_id);
+      headers = ghHeaders(tok);
+    } catch {
+      // Fall back to unauthenticated public check below.
+    }
+  }
+  try {
+    const res = await fetch(`${base}/repos/${project.owner}/${project.name}`, {
+      headers,
+      redirect: "manual",
+    });
+    if (!res.ok) {
+      return false;
+    }
+    const repo = (await res.json()) as { id?: number; private?: boolean };
+    if (typeof repo.id !== "number" || repo.id !== project.github_repo_id) {
+      return false;
+    }
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (repo.private) {
+      await env.DB.prepare(
+        "UPDATE projects SET is_private = 1, visibility_checked_at = ? WHERE id = ?",
+      )
+        .bind(nowSec, project.id)
+        .run();
+      return false;
+    }
+    await env.DB.prepare("UPDATE projects SET visibility_checked_at = ? WHERE id = ?")
+      .bind(nowSec, project.id)
+      .run();
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export interface ConnectableRepo {
@@ -489,24 +551,53 @@ export async function syncProjectBuildToGithub(options: {
   reportUrl: string;
 }): Promise<GithubSyncResult> {
   const { env, project, build, existingCheckRunId, existingCommentId, reportUrl } = options;
+
+  const persistSyncState = async (
+    syncStatus: "synced" | "failed" | "skipped",
+    syncError: string | null,
+    checkRunId: number | null = null,
+    commentId: number | null = null,
+  ) => {
+    await env.DB.prepare(
+      `UPDATE builds
+       SET check_run_id = COALESCE(?, check_run_id),
+           comment_id = COALESCE(?, comment_id),
+           github_sync_status = ?,
+           github_sync_error = ?,
+           updated_at = ?
+       WHERE project_id = ? AND build_id = ?`,
+    )
+      .bind(
+        checkRunId,
+        commentId,
+        syncStatus,
+        syncError,
+        new Date().toISOString(),
+        project.id,
+        build.header.id,
+      )
+      .run();
+  };
+
   const sha = build.header.git.pr_head_sha || build.header.git.commit || "";
   if (!SHA_RE.test(sha)) {
-    return { synced: false, skipped_reason: "build has no full Git commit SHA" };
+    const reason = "build has no full Git commit SHA";
+    await persistSyncState("skipped", reason);
+    return { synced: false, skipped_reason: reason };
   }
 
-  // Never let an older build overwrite a newer build's check status for the same commit SHA.
-  const newer = await env.DB.prepare(
+  // Never let an older build overwrite a newer finalized build's check status for the same commit SHA.
+  const newerShaBuild = await env.DB.prepare(
     `SELECT build_id FROM builds
-     WHERE project_id = ? AND COALESCE(pr_head_sha, commit_sha) = ? AND build_id > ?
+     WHERE project_id = ? AND complete = 1 AND COALESCE(pr_head_sha, commit_sha) = ? AND build_id > ?
      ORDER BY build_id DESC LIMIT 1`,
   )
     .bind(project.id, sha, build.header.id)
     .first<{ build_id: string }>();
-  if (newer) {
-    return {
-      synced: false,
-      skipped_reason: `superseded by newer build ${newer.build_id} for commit ${sha.slice(0, 7)}`,
-    };
+  if (newerShaBuild) {
+    const reason = `superseded by newer finalized build ${newerShaBuild.build_id} for commit ${sha.slice(0, 7)}`;
+    await persistSyncState("skipped", reason);
+    return { synced: false, skipped_reason: reason };
   }
 
   const base = apiBaseOf(env);
@@ -546,11 +637,44 @@ export async function syncProjectBuildToGithub(options: {
   }
 
   if (!token) {
+    const reason =
+      errors[0] || "GitHub App is not installed on this repository (install it from Connect)";
+    await persistSyncState(errors.length > 0 ? "failed" : "skipped", reason);
     return {
       synced: false,
-      skipped_reason:
-        errors[0] || "GitHub App is not installed on this repository (install it from Connect)",
+      skipped_reason: errors.length > 0 ? undefined : reason,
+      error: errors.length > 0 ? reason : undefined,
     };
+  }
+
+  // Verify the target repository still matches the immutable GitHub repository ID before publishing.
+  try {
+    const repoRes = await fetch(`${base}/repos/${project.full_name}`, {
+      headers: ghHeaders(token),
+      redirect: "manual",
+    });
+    if (!repoRes.ok) {
+      const msg = `repository identity check failed (HTTP ${repoRes.status})`;
+      await persistSyncState("failed", msg);
+      return { synced: false, mode, state: check.simpleState, error: msg };
+    }
+    const repoMeta = (await repoRes.json()) as { id?: number; private?: boolean };
+    if (typeof repoMeta.id !== "number" || repoMeta.id !== project.github_repo_id) {
+      const msg = `refusing GitHub sync: ${project.full_name} repository ID no longer matches connected project`;
+      await persistSyncState("failed", msg);
+      return { synced: false, mode, state: check.simpleState, error: msg };
+    }
+    if (typeof repoMeta.private === "boolean" && (repoMeta.private ? 1 : 0) !== project.is_private) {
+      await env.DB.prepare(
+        "UPDATE projects SET is_private = ?, visibility_checked_at = ? WHERE id = ?",
+      )
+        .bind(repoMeta.private ? 1 : 0, Math.floor(Date.now() / 1000), project.id)
+        .run();
+    }
+  } catch (err) {
+    const msg = `repository identity check error: ${String(err)}`;
+    await persistSyncState("failed", msg);
+    return { synced: false, mode, state: check.simpleState, error: msg };
   }
 
   let checkRunId: number | null = existingCheckRunId ?? null;
@@ -654,20 +778,38 @@ export async function syncProjectBuildToGithub(options: {
 
   const pr = build.header.git.pr;
   if (typeof pr === "number" && Number.isInteger(pr) && pr > 0) {
-    try {
-      const targetId =
-        commentId ??
-        (await findOwnedStickyComment(base, project.full_name, pr, token, mode, env.GITHUB_APP_SLUG));
-      const payload = JSON.stringify({ body: markdown });
-      let res: Response;
-      if (targetId) {
-        res = await fetch(`${base}/repos/${project.full_name}/issues/comments/${targetId}`, {
-          method: "PATCH",
-          headers: ghHeaders(token),
-          redirect: "manual",
-          body: payload,
-        });
-        if (res.status === 403 || res.status === 404) {
+    // Only update the shared sticky PR comment when this is the newest finalized build for the PR.
+    const newerPrBuild = await env.DB.prepare(
+      `SELECT build_id FROM builds
+       WHERE project_id = ? AND complete = 1 AND pr_number = ? AND build_id > ?
+       ORDER BY build_id DESC LIMIT 1`,
+    )
+      .bind(project.id, pr, build.header.id)
+      .first<{ build_id: string }>();
+
+    if (!newerPrBuild) {
+      try {
+        const targetId =
+          commentId ??
+          (await findOwnedStickyComment(base, project.full_name, pr, token, mode, env.GITHUB_APP_SLUG));
+        const payload = JSON.stringify({ body: markdown });
+        let res: Response;
+        if (targetId) {
+          res = await fetch(`${base}/repos/${project.full_name}/issues/comments/${targetId}`, {
+            method: "PATCH",
+            headers: ghHeaders(token),
+            redirect: "manual",
+            body: payload,
+          });
+          if (res.status === 403 || res.status === 404) {
+            res = await fetch(`${base}/repos/${project.full_name}/issues/${pr}/comments`, {
+              method: "POST",
+              headers: ghHeaders(token),
+              redirect: "manual",
+              body: payload,
+            });
+          }
+        } else {
           res = await fetch(`${base}/repos/${project.full_name}/issues/${pr}/comments`, {
             method: "POST",
             headers: ghHeaders(token),
@@ -675,32 +817,21 @@ export async function syncProjectBuildToGithub(options: {
             body: payload,
           });
         }
-      } else {
-        res = await fetch(`${base}/repos/${project.full_name}/issues/${pr}/comments`, {
-          method: "POST",
-          headers: ghHeaders(token),
-          redirect: "manual",
-          body: payload,
-        });
+        if (!res.ok) {
+          errors.push(`PR comment HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
+        } else {
+          const created = (await res.json()) as { id?: number };
+          if (typeof created.id === "number") commentId = created.id;
+        }
+      } catch (err) {
+        errors.push(`PR comment error: ${String(err)}`);
       }
-      if (!res.ok) {
-        errors.push(`PR comment HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
-      } else {
-        const created = (await res.json()) as { id?: number };
-        if (typeof created.id === "number") commentId = created.id;
-      }
-    } catch (err) {
-      errors.push(`PR comment error: ${String(err)}`);
     }
   }
 
-  await env.DB.prepare(
-    "UPDATE builds SET check_run_id = COALESCE(?, check_run_id), comment_id = COALESCE(?, comment_id), updated_at = ? WHERE project_id = ? AND build_id = ?",
-  )
-    .bind(checkRunId, commentId, new Date().toISOString(), project.id, build.header.id)
-    .run();
-
   if (errors.length > 0) {
+    const errText = errors.join("; ");
+    await persistSyncState("failed", errText, checkRunId, commentId);
     return {
       synced: false,
       mode,
@@ -708,9 +839,10 @@ export async function syncProjectBuildToGithub(options: {
       check_run_id: checkRunId,
       status_id: statusId,
       comment_id: commentId,
-      error: errors.join("; "),
+      error: errText,
     };
   }
+  await persistSyncState("synced", null, checkRunId, commentId);
   return {
     synced: true,
     mode,

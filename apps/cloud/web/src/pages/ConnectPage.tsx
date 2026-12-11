@@ -3,6 +3,7 @@ import {
   For,
   Loading,
   Show,
+  createEffect,
   createMemo,
   createSignal,
   onSettled,
@@ -24,6 +25,14 @@ export default function ConnectPage() {
   const [connecting, setConnecting] = createSignal<string | null>(null);
   const [created, setCreated] = createSignal<ConnectProjectResponse | null>(null);
   const [copiedKey, setCopiedKey] = createSignal<string | null>(null);
+
+  createEffect(
+    () => app.authVersion(),
+    () => {
+      setCreated(null);
+    },
+    { defer: true },
+  );
 
   onSettled(() => {
     const params = new URLSearchParams(location.search);

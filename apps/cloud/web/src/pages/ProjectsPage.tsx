@@ -11,11 +11,16 @@ import {
 import { useNavigate } from "@solidjs/router";
 import { api, type ProjectSummary } from "../api";
 import { StatusPill, relativeTime } from "../components/StatusPill";
+import { useApp } from "../context";
 
 export default function ProjectsPage() {
   const navigate = useNavigate();
+  const app = useApp();
   const [search, setSearch] = createSignal("");
-  const data = createMemo(() => api.listProjects());
+  const data = createMemo(() => {
+    app.authVersion();
+    return api.listProjects();
+  });
 
   // Redirect legacy v0.2.0 /#build=<ULID> URLs to the multi-repo route.
   onSettled(() => {

@@ -209,10 +209,12 @@ export interface BuildDetail {
 
 export interface ProjectRow {
   id: string;
+  github_repo_id: number;
   owner: string;
   name: string;
   full_name: string;
   is_private: number;
+  visibility_checked_at: number;
   default_branch: string;
   installation_id: number | null;
   storage_prefix: string;
@@ -236,9 +238,12 @@ export interface BuildIndexRow {
   counts_json: string;
   duration_ms: number | null;
   review_count: number;
+  last_review_id: string;
   complete: number;
   check_run_id: number | null;
   comment_id: number | null;
+  github_sync_status: string | null;
+  github_sync_error: string | null;
   updated_at: string;
 }
 

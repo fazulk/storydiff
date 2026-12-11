@@ -28,10 +28,11 @@ npm test
    ```
 2. Create a GitHub App with:
    - **Callback URL**: `https://<your-worker-url>/auth/github/callback`
+   - **Setup URL** (redirect on update): `https://<your-worker-url>/auth/github/callback`
    - **Webhook URL**: `https://<your-worker-url>/api/webhooks/github`
    - **Permissions**: Checks (Read and write), Pull requests (Read and write), Metadata (Read-only)
    - **Events**: Installation, Installation repositories
-   - Enable **Request user authorization (OAuth) during installation**
+   - Leave **Request user authorization (OAuth) during installation** unchecked (Storydiff starts its own CSRF-protected OAuth sign-in flow when the setup redirect arrives without a session).
 3. Set Worker secrets:
    ```sh
    npx wrangler secret put GITHUB_APP_ID

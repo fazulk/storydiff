@@ -40,12 +40,16 @@ function priorityOf(row: ReviewRow): number {
 
 export default function BuildReviewPage() {
   const params = useParams();
+  const app = useApp();
 
   const owner = createMemo(() => params.owner ?? "");
   const repo = createMemo(() => params.repo ?? "");
   const buildId = createMemo(() => params.buildId ?? "");
 
-  const buildQuery = createMemo(() => api.getBuild(owner(), repo(), buildId()));
+  const buildQuery = createMemo(() => {
+    app.authVersion();
+    return api.getBuild(owner(), repo(), buildId());
+  });
 
   return (
     <Errored
@@ -108,19 +112,38 @@ function BuildStudio(props: {
   const location = useLocation();
   const app = useApp();
 
-  // Local patched override after review mutations so the UI updates immediately without flicker.
+  // Temporary patched override while refresh(buildQuery) is in flight; cleared as soon as props.loaded catches up.
   const [override, setOverride] = createSignal<{
     key: string;
+    lastReviewId: string;
     detail: BuildDetailResponse;
   } | null>(null);
 
   const routeKey = createMemo(() => `${props.owner}/${props.repo}/${props.buildId}`);
 
+  const loadedLastReviewId = createMemo(() => {
+    const list = props.loaded.reviews;
+    return list.length > 0 ? list[list.length - 1]!.id : "";
+  });
+
   const detail = createMemo<BuildDetailResponse>(() => {
     const ov = override();
-    if (ov && ov.key === routeKey()) return ov.detail;
+    if (ov && ov.key === routeKey() && loadedLastReviewId() < ov.lastReviewId) {
+      return ov.detail;
+    }
     return props.loaded;
   });
+
+  // Clear local override once the refreshed server query catches up or the user signs out.
+  createEffect(
+    () => ({ key: routeKey(), rev: loadedLastReviewId(), auth: app.authVersion() }),
+    ({ key, rev }) => {
+      const ov = override();
+      if (ov && (ov.key !== key || rev >= ov.lastReviewId)) {
+        setOverride(null);
+      }
+    },
+  );
 
   const [filter, setFilter] = createSignal<RowFilter>("changed");
   const [search, setSearch] = createSignal("");
@@ -252,7 +275,20 @@ function BuildStudio(props: {
         comment: note || undefined,
       });
       if (routeKey() === snapshotRouteKey) {
-        setOverride({ key: snapshotRouteKey, detail: { ...res.build, permissions: perms } });
+        const lastRev =
+          res.build.reviews.length > 0
+            ? res.build.reviews[res.build.reviews.length - 1]!.id
+            : res.event.id;
+        setOverride({
+          key: snapshotRouteKey,
+          lastReviewId: lastRev,
+          detail: {
+            ...res.build,
+            github_sync_status: res.github.synced ? "synced" : res.github.error ? "failed" : "skipped",
+            github_sync_error: res.github.error ?? res.github.skipped_reason ?? null,
+            permissions: perms,
+          },
+        });
         setComment("");
         notifyGithubSync(res.github, decision);
 
@@ -393,6 +429,42 @@ function BuildStudio(props: {
                 GitHub: {gh().synced ? gh().state : "not synced"}
               </span>
             )}
+          </Show>
+
+          <Show
+            when={
+              detail().permissions.canReview &&
+              (detail().github_sync_status === "failed" || Boolean(lastSync()?.error))
+            }
+          >
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              disabled={busy()}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  const res = await api.syncBuildGithub(props.owner, props.repo, props.buildId);
+                  setLastSync(res.github);
+                  props.onRefresh();
+                  app.pushToast({
+                    kind: res.github.synced ? "success" : "warning",
+                    title: res.github.synced ? "GitHub Check Run synced" : "GitHub sync incomplete",
+                    detail: res.github.error ?? res.github.skipped_reason,
+                  });
+                } catch (err) {
+                  app.pushToast({
+                    kind: "error",
+                    title: "Retry GitHub sync failed",
+                    detail: err instanceof Error ? err.message : String(err),
+                  });
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              Retry GitHub sync
+            </button>
           </Show>
 
           <Show when={detail().permissions.canReview && pendingRows().length > 0}>

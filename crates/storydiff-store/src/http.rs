@@ -51,14 +51,26 @@ impl HttpConfig {
 pub(crate) fn validate_http_base(url: &Url) -> Result<(), StoreError> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err(StoreError::Config(format!(
-            "HTTP store URL must use http:// or https://, got {:?}",
+            "HTTP store URL must use https:// (or http:// for loopback), got {:?}",
             url.scheme()
         )));
     }
-    if url.host_str().is_none() {
+    let Some(host) = url.host() else {
         return Err(StoreError::Config(
             "HTTP store URL is missing a host".into(),
         ));
+    };
+    if url.scheme() == "http" {
+        let is_loopback = match host {
+            url::Host::Domain(d) => d.eq_ignore_ascii_case("localhost"),
+            url::Host::Ipv4(ip) => ip.is_loopback(),
+            url::Host::Ipv6(ip) => ip.is_loopback(),
+        };
+        if !is_loopback {
+            return Err(StoreError::Config(format!(
+                "remote HTTP store requires https:// to protect bearer tokens (http:// is only allowed for loopback hosts, got {host})"
+            )));
+        }
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err(StoreError::Config(

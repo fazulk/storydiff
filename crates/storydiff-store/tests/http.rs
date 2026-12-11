@@ -158,3 +158,26 @@ async fn http_object_store_round_trips_put_get_exists_and_paginated_list() {
     let report = store.fsck().await.unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
 }
+
+#[test]
+fn http_object_store_rejects_plaintext_non_loopback_urls() {
+    let remote_http = Url::parse("http://cloud.example.com/api/store").unwrap();
+    let err = HttpObjectStore::new(HttpConfig {
+        base: remote_http,
+        token: Some("sd_proj_secret".into()),
+    })
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("https://"),
+        "expected https error, got: {err}"
+    );
+
+    let remote_https = Url::parse("https://cloud.example.com/api/store").unwrap();
+    assert!(
+        HttpObjectStore::new(HttpConfig {
+            base: remote_https,
+            token: Some("sd_proj_secret".into()),
+        })
+        .is_ok()
+    );
+}

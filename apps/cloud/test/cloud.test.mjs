@@ -176,20 +176,42 @@ async function startMockGitHub() {
       const key = `${repoMatch[1]}/${repoMatch[2]}`.toLowerCase();
       const repo = state.repos.get(key);
       if (!repo) return send(404, { message: "Not Found" });
+      if (token.startsWith("ghs_mock_inst_")) {
+        return send(200, {
+          id: repo.id,
+          private: repo.private,
+          default_branch: repo.default_branch,
+        });
+      }
       const perms = repo.permsByToken.get(token);
       if (!perms) {
         if (repo.private) return send(404, { message: "Not Found" });
         return send(200, {
+          id: repo.id,
           private: false,
           default_branch: repo.default_branch,
-          permissions: { pull: true, push: false, admin: false },
+          permissions: { pull: true, push: false, maintain: false, admin: false },
         });
       }
       return send(200, {
+        id: repo.id,
         private: repo.private,
         default_branch: repo.default_branch,
         permissions: perms,
       });
+    }
+
+    // POST /login/oauth/access_token (for refresh-token testing)
+    if (url.pathname === "/login/oauth/access_token" && req.method === "POST") {
+      if (body?.grant_type === "refresh_token" && body.refresh_token === "ghr_valid") {
+        return send(200, {
+          access_token: "tok_refreshed",
+          expires_in: 28800,
+          refresh_token: "ghr_rotated",
+          refresh_token_expires_in: 86400 * 14,
+        });
+      }
+      return send(401, { error: "bad_refresh_token" });
     }
 
     // POST /repos/:owner/:repo/check-runs
@@ -396,20 +418,23 @@ test("multi-tenant SaaS E2E: connect project -> HTTP store ingest -> yellow Chec
   const pkcs1Pem = privateKey.export({ type: "pkcs1", format: "pem" }).toString();
 
   gh.state.repos.set("acme/widgets", {
+    id: 1001,
     private: false,
     default_branch: "main",
     installation_id: 77,
     permsByToken: new Map([
-      ["tok_alice", { pull: true, push: true, admin: true }],
-      ["tok_reader", { pull: true, push: false, admin: false }],
+      ["tok_alice", { pull: true, push: true, maintain: true, admin: true }],
+      ["tok_writer", { pull: true, push: true, maintain: false, admin: false }],
+      ["tok_reader", { pull: true, push: false, maintain: false, admin: false }],
     ]),
   });
   gh.state.repos.set("acme/secret-ui", {
+    id: 1002,
     private: true,
     default_branch: "main",
     installation_id: 77,
     permsByToken: new Map([
-      ["tok_alice", { pull: true, push: true, admin: true }],
+      ["tok_alice", { pull: true, push: true, maintain: true, admin: true }],
     ]),
   });
 
@@ -494,13 +519,30 @@ test("multi-tenant SaaS E2E: connect project -> HTTP store ingest -> yellow Chec
     assert.equal((await putObj(pubData.project_token, `blobs/${SAMPLE_BLOB.slice(0, 2)}/${SAMPLE_BLOB}.png`, TINY_PNG)).status, 201);
     // Duplicate PUT returns 412 AlreadyExists.
     assert.equal((await putObj(pubData.project_token, `blobs/${SAMPLE_BLOB.slice(0, 2)}/${SAMPLE_BLOB}.png`, TINY_PNG)).status, 412);
-    // Blob read returns image/png.
+    // Blob read returns image/png with non-public short-lived cache header.
     const blobRes = await handleRequest(
       new Request(`https://cloud.storydiff.test/api/projects/acme/widgets/blobs/${SAMPLE_BLOB}`),
       env,
     );
     assert.equal(blobRes.status, 200);
     assert.equal(blobRes.headers.get("content-type"), "image/png");
+    assert.ok(!blobRes.headers.get("cache-control").includes("public"));
+
+    // Invalid ingest payloads (lone surrogate, mismatched build ID, invalid PNG) fail 400 without poisoning R2.
+    assert.equal(
+      (await putObj(pubData.project_token, `blobs/${"c".repeat(2)}/${"c".repeat(64)}.png`, "not-a-png")).status,
+      400,
+    );
+    assert.equal(
+      (
+        await putObj(
+          pubData.project_token,
+          `builds/${buildId}/header.json`,
+          '{"schema":1,"id":"' + buildId + '","shard_count":1,"git":{"branch":"bad \\ud800"}}',
+        )
+      ).status,
+      400,
+    );
     assert.equal((await putObj(pubData.project_token, `builds/${buildId}/header.json`, JSON.stringify(header))).status, 201);
 
     // Before summary.json is uploaded, build must stay "incomplete" (never "passed" or "accepted").
@@ -624,7 +666,26 @@ test("multi-tenant SaaS E2E: connect project -> HTTP store ingest -> yellow Chec
     assert.equal(gh.state.checkRuns[2].method, "POST");
     assert.equal(gh.state.checkRuns[2].status, "in_progress");
 
-    // 6. Token rotation invalidates old project token immediately.
+    // 6. Plain writer (push only, no maintain/admin) cannot rotate token or disconnect project (403).
+    const writerCookie = await seedUserSession(env, { githubId: 103, login: "carol-writer", ghToken: "tok_writer" });
+    const writerRotate = await handleRequest(
+      new Request("https://cloud.storydiff.test/api/projects/acme/widgets/rotate-token", {
+        method: "POST",
+        headers: { "X-Storydiff-Request": "1", Cookie: writerCookie },
+      }),
+      env,
+    );
+    assert.equal(writerRotate.status, 403);
+    const writerDelete = await handleRequest(
+      new Request("https://cloud.storydiff.test/api/projects/acme/widgets", {
+        method: "DELETE",
+        headers: { "X-Storydiff-Request": "1", Cookie: writerCookie },
+      }),
+      env,
+    );
+    assert.equal(writerDelete.status, 403);
+
+    // Maintainer/admin token rotation invalidates old project token immediately.
     const rotateRes = await handleRequest(
       new Request("https://cloud.storydiff.test/api/projects/acme/widgets/rotate-token", {
         method: "POST",
@@ -677,6 +738,30 @@ test("multi-tenant SaaS E2E: connect project -> HTTP store ingest -> yellow Chec
       )
     ).json();
     assert.equal(afterDel.project.installation_id, null);
+
+    // 8. High 1: If acme/widgets becomes private on GitHub, anonymous reads fail closed immediately.
+    gh.state.repos.get("acme/widgets").private = true;
+    const anonPrivateBuild = await handleRequest(
+      new Request(`https://cloud.storydiff.test/api/projects/acme/widgets/builds/${buildId}`),
+      env,
+    );
+    assert.equal(anonPrivateBuild.status, 401);
+    const anonPrivateBlob = await handleRequest(
+      new Request(`https://cloud.storydiff.test/api/projects/acme/widgets/blobs/${SAMPLE_BLOB}`),
+      env,
+    );
+    assert.equal(anonPrivateBlob.status, 401);
+
+    // 9. High 2: If another repo replaces the acme/widgets slug with a different immutable repo ID, access is denied.
+    gh.state.repos.get("acme/widgets").id = 999999;
+    gh.state.repos.get("acme/widgets").private = false;
+    const hijackedRead = await handleRequest(
+      new Request(`https://cloud.storydiff.test/api/projects/acme/widgets/builds/${buildId}`, {
+        headers: { Cookie: aliceCookie },
+      }),
+      env,
+    );
+    assert.equal(hijackedRead.status, 403);
   } finally {
     await gh.close();
   }
@@ -688,10 +773,11 @@ test("auth & supersession: OAuth CSRF/open-redirect guards, setup_action redirec
   const pkcs1Pem = privateKey.export({ type: "pkcs1", format: "pem" }).toString();
 
   gh.state.repos.set("acme/widgets", {
+    id: 2001,
     private: false,
     default_branch: "main",
     installation_id: 88,
-    permsByToken: new Map([["tok_alice", { pull: true, push: true, admin: true }]]),
+    permsByToken: new Map([["tok_alice", { pull: true, push: true, maintain: true, admin: true }]]),
   });
 
   const env = {
@@ -729,18 +815,80 @@ test("auth & supersession: OAuth CSRF/open-redirect guards, setup_action redirec
     );
     assert.equal(badState.status, 403);
 
-    // GitHub App post-install callback (?installation_id=88&setup_action=install) redirects to /connect?installed=1.
-    const setupRes = await handleRequest(
+    // GitHub App post-install callback (?installation_id=88&setup_action=install) while signed out starts stateful OAuth.
+    const setupSignedOut = await handleRequest(
       new Request(
         "https://cloud.storydiff.test/auth/github/callback?installation_id=88&setup_action=install",
       ),
       env,
     );
-    assert.equal(setupRes.status, 302);
-    assert.equal(setupRes.headers.get("location"), "/connect?installed=1");
+    assert.equal(setupSignedOut.status, 302);
+    assert.equal(setupSignedOut.headers.get("location"), "/auth/github?next=%2Fconnect%3Finstalled%3D1");
 
     // Seed project + two builds on the same commit SHA; reviewing build 1 must not overwrite build 2 on GitHub.
     const aliceCookie = await seedUserSession(env, { githubId: 201, login: "alice", ghToken: "tok_alice" });
+
+    // Post-install callback while signed in redirects straight to /connect?installed=1.
+    const setupSignedIn = await handleRequest(
+      new Request(
+        "https://cloud.storydiff.test/auth/github/callback?installation_id=88&setup_action=install",
+        { headers: { Cookie: aliceCookie } },
+      ),
+      env,
+    );
+    assert.equal(setupSignedIn.status, 302);
+    assert.equal(setupSignedIn.headers.get("location"), "/connect?installed=1");
+
+    // Expired upstream GitHub token without refresh token logs the user out cleanly on /api/me.
+    const expiredSessRaw = "sd_sess_expired_test";
+    await env.DB.prepare(
+      `INSERT INTO sessions (id_hash, user_id, gh_token_enc, gh_refresh_enc, gh_token_expires_at, expires_at, created_at)
+       VALUES (?, ?, ?, NULL, ?, ?, ?)`,
+    )
+      .bind(
+        await sha256Hex(expiredSessRaw),
+        201,
+        await encryptText(env.SESSION_SECRET, "tok_dead"),
+        Math.floor(Date.now() / 1000) - 60,
+        Math.floor(Date.now() / 1000) + 3600,
+        new Date().toISOString(),
+      )
+      .run();
+    const expiredMe = await (
+      await handleRequest(
+        new Request("https://cloud.storydiff.test/api/me", {
+          headers: { Cookie: `storydiff_session=${expiredSessRaw}` },
+        }),
+        env,
+      )
+    ).json();
+    assert.equal(expiredMe.user, null);
+
+    // Expired upstream GitHub token WITH valid refresh token refreshes transparently.
+    const refreshSessRaw = "sd_sess_refresh_test";
+    await env.DB.prepare(
+      `INSERT INTO sessions (id_hash, user_id, gh_token_enc, gh_refresh_enc, gh_token_expires_at, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    )
+      .bind(
+        await sha256Hex(refreshSessRaw),
+        201,
+        await encryptText(env.SESSION_SECRET, "tok_old"),
+        await encryptText(env.SESSION_SECRET, "ghr_valid"),
+        Math.floor(Date.now() / 1000) - 10,
+        Math.floor(Date.now() / 1000) + 3600,
+        new Date().toISOString(),
+      )
+      .run();
+    const refreshedMe = await (
+      await handleRequest(
+        new Request("https://cloud.storydiff.test/api/me", {
+          headers: { Cookie: `storydiff_session=${refreshSessRaw}` },
+        }),
+        env,
+      )
+    ).json();
+    assert.equal(refreshedMe.user?.login, "alice");
     const proj = await (
       await handleRequest(
         new Request("https://cloud.storydiff.test/api/projects", {

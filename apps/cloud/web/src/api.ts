@@ -164,7 +164,7 @@ export interface ProjectSummary {
 
 export interface ProjectDetailResponse {
   project: ProjectSummary;
-  permissions: { canReview: boolean; isAdmin: boolean };
+  permissions: { canReview: boolean; canManage: boolean; isAdmin: boolean };
   cloud_url: string;
   install_url: string | null;
 }
@@ -184,6 +184,8 @@ export interface BuildListItem {
   complete: boolean;
   check_run_id: number | null;
   comment_id: number | null;
+  github_sync_status?: string | null;
+  github_sync_error?: string | null;
 }
 
 export interface BuildDetailResponse {
@@ -194,7 +196,9 @@ export interface BuildDetailResponse {
   complete: boolean;
   reviews: ReviewEvent[];
   rows: ReviewRow[];
-  permissions: { canReview: boolean; isAdmin: boolean };
+  github_sync_status?: string | null;
+  github_sync_error?: string | null;
+  permissions: { canReview: boolean; canManage: boolean; isAdmin: boolean };
 }
 
 export interface GithubSyncResult {
@@ -291,6 +295,8 @@ on:
 
 jobs:
   storydiff:
+    # Fork PRs do not receive repository secrets; skip them rather than using pull_request_target.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -364,6 +370,11 @@ export const api = {
     requestJson<ReviewResponse>(
       `/api/projects/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/builds/${encodeURIComponent(buildId)}/reviews`,
       { method: "POST", body: JSON.stringify(payload) },
+    ),
+  syncBuildGithub: (owner: string, repo: string, buildId: string) =>
+    requestJson<{ github: GithubSyncResult }>(
+      `/api/projects/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/builds/${encodeURIComponent(buildId)}/sync-github`,
+      { method: "POST" },
     ),
   resolveLegacyBuild: (buildId: string) =>
     requestJson<{ owner: string; name: string; build_id: string }>(

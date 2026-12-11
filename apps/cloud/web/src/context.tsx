@@ -17,6 +17,7 @@ export interface ToastItem {
 
 export interface AppContextValue {
   me: Accessor<MeResponse>;
+  authVersion: Accessor<number>;
   refreshMe: () => void;
   logout: () => Promise<void>;
   toasts: Accessor<ToastItem[]>;
@@ -28,6 +29,7 @@ export const AppContext = createContext<AppContextValue>();
 
 export function createAppContextValue(): AppContextValue {
   const me = createMemo(() => api.me());
+  const [authVersion, setAuthVersion] = createSignal(0);
   const [toasts, setToasts] = createSignal<ToastItem[]>([]);
   let nextToastId = 1;
 
@@ -47,11 +49,12 @@ export function createAppContextValue(): AppContextValue {
 
   const logout = async () => {
     await api.logout();
+    setAuthVersion((v) => v + 1);
     refresh(me);
     pushToast({ kind: "info", title: "Signed out" });
   };
 
-  return { me, refreshMe, logout, toasts, pushToast, dismissToast };
+  return { me, authVersion, refreshMe, logout, toasts, pushToast, dismissToast };
 }
 
 export function useApp(): AppContextValue {

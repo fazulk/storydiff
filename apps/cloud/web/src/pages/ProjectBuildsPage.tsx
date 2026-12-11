@@ -3,6 +3,7 @@ import {
   For,
   Loading,
   Show,
+  createEffect,
   createMemo,
   createSignal,
   refresh,
@@ -29,12 +30,26 @@ export default function ProjectBuildsPage() {
   const [rotatedToken, setRotatedToken] = createSignal<string | null>(null);
   const [busyAction, setBusyAction] = createSignal<string | null>(null);
 
-  const projectData = createMemo(() => api.getProject(owner(), repo()));
-  const buildsData = createMemo(() =>
-    api.listBuilds(owner(), repo(), {
+  const projectData = createMemo(() => {
+    app.authVersion();
+    return api.getProject(owner(), repo());
+  });
+  const buildsData = createMemo(() => {
+    app.authVersion();
+    return api.listBuilds(owner(), repo(), {
       status: statusFilter(),
       branch: branchFilter() || undefined,
-    }),
+    });
+  });
+
+  // Clear any revealed token or open settings dialog when the user signs out.
+  createEffect(
+    () => app.authVersion(),
+    () => {
+      setRotatedToken(null);
+      setSettingsOpen(false);
+    },
+    { defer: true },
   );
 
   const copyText = async (text: string) => {
@@ -292,7 +307,7 @@ export default function ProjectBuildsPage() {
                     </button>
                   </div>
 
-                  <Show when={projectData().permissions.canReview}>
+                  <Show when={projectData().permissions.canManage}>
                     <div class="divider" />
                     <div class="setting-row">
                       <div>

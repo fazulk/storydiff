@@ -13,6 +13,7 @@ import {
   isValidRepoParts,
   listConnectableRepos,
   syncProjectBuildToGithub,
+  verifyProjectIsPublic,
 } from "./github.ts";
 import { HttpError, ProjectR2Store } from "./r2.ts";
 import type {
@@ -23,7 +24,7 @@ import type {
   ProjectRow,
   SessionUser,
 } from "./types.ts";
-import { isValidUlid, newUlid } from "./ulid.ts";
+import { isValidDigest, isValidUlid, newUlid } from "./ulid.ts";
 
 const CLOUD_VERSION = "0.3.0";
 const CSRF_HEADER = "x-storydiff-request";
@@ -149,6 +150,118 @@ function assertWellFormed(field: string, value: string): void {
   }
 }
 
+function assertAllStringsWellFormed(value: unknown, path = "body"): void {
+  if (typeof value === "string") {
+    if (!value.isWellFormed()) {
+      throw new HttpError(400, `${path} contains invalid UTF-16 surrogate code units`);
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      assertAllStringsWellFormed(value[i], `${path}[${i}]`);
+    }
+    return;
+  }
+  if (value && typeof value === "object") {
+    for (const [k, v] of Object.entries(value)) {
+      if (!k.isWellFormed()) {
+        throw new HttpError(400, `${path} key contains invalid UTF-16 surrogate code units`);
+      }
+      assertAllStringsWellFormed(v, `${path}.${k}`);
+    }
+  }
+}
+
+const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+function validateIngestUpload(relKey: string, bytes: Uint8Array): void {
+  const blobMatch = /^blobs\/([0-9a-f]{2})\/([0-9a-f]{64})\.png$/.exec(relKey);
+  if (blobMatch) {
+    if (blobMatch[1] !== blobMatch[2]!.slice(0, 2) || !isValidDigest(blobMatch[2]!)) {
+      throw new HttpError(400, `invalid blob path ${JSON.stringify(relKey)}`);
+    }
+    if (bytes.byteLength < PNG_MAGIC.length) {
+      throw new HttpError(400, "blob upload is not a valid PNG");
+    }
+    for (let i = 0; i < PNG_MAGIC.length; i++) {
+      if (bytes[i] !== PNG_MAGIC[i]) {
+        throw new HttpError(400, "blob upload is not a valid PNG");
+      }
+    }
+    return;
+  }
+
+  if (!relKey.endsWith(".json")) return;
+
+  let parsed: unknown;
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes);
+    parsed = JSON.parse(text);
+  } catch (err) {
+    throw new HttpError(400, `invalid JSON upload for ${relKey}: ${String(err)}`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new HttpError(400, `JSON upload for ${relKey} must be an object`);
+  }
+  assertAllStringsWellFormed(parsed, relKey);
+  const obj = parsed as Record<string, unknown>;
+
+  const headerMatch = /^builds\/([^/]+)\/header\.json$/.exec(relKey);
+  if (headerMatch) {
+    if (!isValidUlid(headerMatch[1]!) || obj.id !== headerMatch[1] || obj.schema !== 1) {
+      throw new HttpError(400, "header.json has mismatched build id or unsupported schema");
+    }
+    if (typeof obj.shard_count !== "number" || !Number.isInteger(obj.shard_count) || obj.shard_count < 1) {
+      throw new HttpError(400, "header.json has invalid shard_count");
+    }
+    return;
+  }
+
+  const shardMatch = /^builds\/([^/]+)\/shards\/(\d+)\.json$/.exec(relKey);
+  if (shardMatch) {
+    const expectedIdx = Number.parseInt(shardMatch[2]!, 10);
+    if (
+      !isValidUlid(shardMatch[1]!) ||
+      obj.build !== shardMatch[1] ||
+      obj.schema !== 1 ||
+      obj.index !== expectedIdx ||
+      !Array.isArray(obj.rows)
+    ) {
+      throw new HttpError(400, "shard JSON has mismatched build id, index, or schema");
+    }
+    return;
+  }
+
+  const summaryMatch = /^builds\/([^/]+)\/summary\.json$/.exec(relKey);
+  if (summaryMatch) {
+    if (
+      !isValidUlid(summaryMatch[1]!) ||
+      obj.build !== summaryMatch[1] ||
+      obj.schema !== 1 ||
+      !Array.isArray(obj.missing_shards) ||
+      !obj.counts ||
+      typeof obj.counts !== "object"
+    ) {
+      throw new HttpError(400, "summary.json has mismatched build id or invalid structure");
+    }
+    return;
+  }
+
+  const reviewMatch = /^reviews\/([^/]+)\/([^/]+)\.json$/.exec(relKey);
+  if (reviewMatch) {
+    if (
+      !isValidUlid(reviewMatch[1]!) ||
+      !isValidUlid(reviewMatch[2]!) ||
+      obj.build !== reviewMatch[1] ||
+      obj.id !== reviewMatch[2] ||
+      obj.schema !== 1
+    ) {
+      throw new HttpError(400, "review event JSON has mismatched build/event id or schema");
+    }
+  }
+}
+
 async function authenticateProjectToken(request: Request, env: CloudEnv): Promise<ProjectRow> {
   const auth = request.headers.get("authorization") ?? "";
   const token = auth.startsWith("Bearer ") ? auth.slice("Bearer ".length).trim() : "";
@@ -183,12 +296,13 @@ async function indexBuildInD1(
   build: LoadedBuild,
 ): Promise<void> {
   const summary = build.summary ?? computeSummary(build.header, build.shards);
+  const lastReviewId = build.reviews.length > 0 ? build.reviews[build.reviews.length - 1]!.id : "";
   const now = new Date().toISOString();
   await env.DB.prepare(
     `INSERT INTO builds (
        project_id, build_id, created_at, branch, commit_sha, pr_number, pr_head_sha,
-       baseline_id, status, counts_json, duration_ms, review_count, complete, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       baseline_id, status, counts_json, duration_ms, review_count, last_review_id, complete, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(project_id, build_id) DO UPDATE SET
        branch = excluded.branch,
        commit_sha = excluded.commit_sha,
@@ -199,8 +313,11 @@ async function indexBuildInD1(
        counts_json = excluded.counts_json,
        duration_ms = excluded.duration_ms,
        review_count = excluded.review_count,
+       last_review_id = excluded.last_review_id,
        complete = excluded.complete,
-       updated_at = excluded.updated_at`,
+       updated_at = excluded.updated_at
+     WHERE COALESCE(builds.last_review_id, '') <= excluded.last_review_id
+       AND (builds.complete = 0 OR excluded.complete = 1)`,
   )
     .bind(
       project.id,
@@ -215,6 +332,7 @@ async function indexBuildInD1(
       JSON.stringify(summary.counts),
       build.summary?.duration_ms ?? null,
       build.reviews.length,
+      lastReviewId,
       build.summary ? 1 : 0,
       now,
     )
@@ -225,25 +343,40 @@ async function ensureProjectAccess(
   env: CloudEnv,
   project: ProjectRow,
   user: SessionUser | null,
-  level: "read" | "review" | "admin",
-): Promise<{ canReview: boolean; isAdmin: boolean }> {
+  level: "read" | "review" | "manage",
+): Promise<{ canReview: boolean; canManage: boolean; isAdmin: boolean }> {
   if (!user) {
     if (level === "read" && project.is_private === 0) {
-      return { canReview: false, isAdmin: false };
+      const confirmedPublic = await verifyProjectIsPublic(env, project);
+      if (confirmedPublic) {
+        return { canReview: false, canManage: false, isAdmin: false };
+      }
     }
     throw new HttpError(401, "sign in with GitHub to access this repository");
   }
   const access = await checkUserRepoAccess(env, user.gh_token, project.owner, project.name);
+  if (!access.exists || access.repoId !== project.github_repo_id) {
+    throw new HttpError(403, `repository identity could not be verified for ${project.full_name}`);
+  }
+  const livePrivate = access.isPrivate ? 1 : 0;
+  if (livePrivate !== project.is_private) {
+    await env.DB.prepare(
+      "UPDATE projects SET is_private = ?, visibility_checked_at = ? WHERE id = ?",
+    )
+      .bind(livePrivate, Math.floor(Date.now() / 1000), project.id)
+      .run();
+    project.is_private = livePrivate;
+  }
   if (level === "read" && !access.canRead) {
     throw new HttpError(403, `you do not have read access to ${project.full_name}`);
   }
   if (level === "review" && !access.canReview) {
     throw new HttpError(403, `write access on ${project.full_name} is required to review diffs`);
   }
-  if (level === "admin" && !access.isAdmin && !access.canReview) {
-    throw new HttpError(403, `admin or maintainer access on ${project.full_name} is required`);
+  if (level === "manage" && !access.canManage) {
+    throw new HttpError(403, `maintain or admin access on ${project.full_name} is required`);
   }
-  return { canReview: access.canReview, isAdmin: access.isAdmin };
+  return { canReview: access.canReview, canManage: access.canManage, isAdmin: access.isAdmin };
 }
 
 function formatBuildRow(row: BuildIndexRow) {
@@ -268,6 +401,8 @@ function formatBuildRow(row: BuildIndexRow) {
     complete: row.complete === 1,
     check_run_id: row.check_run_id,
     comment_id: row.comment_id,
+    github_sync_status: row.github_sync_status,
+    github_sync_error: row.github_sync_error,
   };
 }
 
@@ -316,6 +451,7 @@ async function handleStoreIngest(
         throw new HttpError(400, "If-None-Match: * header is required");
       }
       const bytes = await readBoundedBytes(request, MAX_OBJECT_UPLOAD);
+      validateIngestUpload(relKey, bytes);
       const contentType = relKey.endsWith(".png")
         ? "image/png"
         : relKey.endsWith(".json")
@@ -342,7 +478,7 @@ async function handleStoreIngest(
               )
                 .bind(project.id, buildId)
                 .first<{ check_run_id: number | null; comment_id: number | null }>();
-              await syncProjectBuildToGithub({
+              let sync = await syncProjectBuildToGithub({
                 env,
                 project,
                 build: loaded,
@@ -350,10 +486,21 @@ async function handleStoreIngest(
                 existingCommentId: existing?.comment_id,
                 reportUrl: buildUrlFor(origin, project, buildId),
               });
+              // Retry once immediately on transient GitHub API error.
+              if (!sync.synced && sync.error) {
+                sync = await syncProjectBuildToGithub({
+                  env,
+                  project,
+                  build: loaded,
+                  existingCheckRunId: sync.check_run_id ?? existing?.check_run_id,
+                  existingCommentId: sync.comment_id ?? existing?.comment_id,
+                  reportUrl: buildUrlFor(origin, project, buildId),
+                });
+              }
             }
           }
         } catch {
-          // Non-fatal: the object itself is safely stored in R2; users can also trigger /sync.
+          // Non-fatal: the object itself is safely stored in R2; users can retry via /sync or /sync-github.
         }
       }
 
@@ -417,22 +564,22 @@ async function handleGithubWebhook(request: Request, env: CloudEnv): Promise<Res
         .run();
     }
   } else if (event === "installation_repositories" && typeof instId === "number") {
-    const added = (payload.repositories_added as Array<{ full_name?: string }>) ?? [];
-    const removed = (payload.repositories_removed as Array<{ full_name?: string }>) ?? [];
+    const added = (payload.repositories_added as Array<{ id?: number; full_name?: string }>) ?? [];
+    const removed = (payload.repositories_removed as Array<{ id?: number; full_name?: string }>) ?? [];
     for (const r of added) {
-      if (!r.full_name) continue;
+      if (typeof r.id !== "number") continue;
       await env.DB.prepare(
-        "UPDATE projects SET installation_id = ? WHERE LOWER(full_name) = ?",
+        "UPDATE projects SET installation_id = ? WHERE github_repo_id = ?",
       )
-        .bind(instId, r.full_name.toLowerCase())
+        .bind(instId, r.id)
         .run();
     }
     for (const r of removed) {
-      if (!r.full_name) continue;
+      if (typeof r.id !== "number") continue;
       await env.DB.prepare(
-        "UPDATE projects SET installation_id = NULL WHERE LOWER(full_name) = ? AND installation_id = ?",
+        "UPDATE projects SET installation_id = NULL WHERE github_repo_id = ? AND installation_id = ?",
       )
-        .bind(r.full_name.toLowerCase(), instId)
+        .bind(r.id, instId)
         .run();
     }
   }
@@ -508,9 +655,7 @@ export async function handleRequest(
       const buildId = decodeSegment(resolveMatch[1]!);
       if (!isValidUlid(buildId)) throw new HttpError(400, "invalid build id");
       const found = await env.DB.prepare(
-        `SELECT p.owner, p.name, p.is_private, p.id, p.full_name, p.default_branch,
-                p.installation_id, p.storage_prefix, p.token_hash, p.token_prefix,
-                p.check_context, p.created_by, p.created_at
+        `SELECT p.*
          FROM builds b JOIN projects p ON p.id = b.project_id
          WHERE b.build_id = ? LIMIT 1`,
       )
@@ -549,10 +694,22 @@ export async function handleRequest(
 
       const visible = [];
       for (const p of results) {
-        if (p.is_private === 1) {
-          if (!user) continue;
+        if (!user) {
+          if (p.is_private === 1) continue;
+          const stillPublic = await verifyProjectIsPublic(env, p);
+          if (!stillPublic) continue;
+        } else {
           const access = await checkUserRepoAccess(env, user.gh_token, p.owner, p.name);
-          if (!access.canRead) continue;
+          if (!access.exists || access.repoId !== p.github_repo_id || !access.canRead) continue;
+          const livePrivate = access.isPrivate ? 1 : 0;
+          if (livePrivate !== p.is_private) {
+            await env.DB.prepare(
+              "UPDATE projects SET is_private = ?, visibility_checked_at = ? WHERE id = ?",
+            )
+              .bind(livePrivate, Math.floor(Date.now() / 1000), p.id)
+              .run();
+            p.is_private = livePrivate;
+          }
         }
         visible.push({
           id: p.id,
@@ -607,13 +764,15 @@ export async function handleRequest(
         throw new HttpError(400, "provide valid owner and name");
       }
       const access = await checkUserRepoAccess(env, user.gh_token, owner, name);
-      if (!access.exists || !access.canReview) {
-        throw new HttpError(403, `write or admin permission on ${owner}/${name} is required`);
+      if (!access.exists || !access.canManage || access.repoId === null) {
+        throw new HttpError(403, `maintain or admin permission on ${owner}/${name} is required`);
       }
 
       const fullName = `${owner}/${name}`;
-      const existing = await env.DB.prepare("SELECT id FROM projects WHERE LOWER(full_name) = ?")
-        .bind(fullName.toLowerCase())
+      const existing = await env.DB.prepare(
+        "SELECT id FROM projects WHERE LOWER(full_name) = ? OR github_repo_id = ?",
+      )
+        .bind(fullName.toLowerCase(), access.repoId)
         .first<{ id: string }>();
       if (existing) {
         throw new HttpError(409, `project ${fullName} is already connected`);
@@ -626,19 +785,23 @@ export async function handleRequest(
       const tokenPrefix = rawToken.slice(0, 14);
       const storagePrefix = `projects/${projectId}`;
       const now = new Date().toISOString();
+      const nowSec = Math.floor(Date.now() / 1000);
 
       await env.DB.prepare(
         `INSERT INTO projects (
-           id, owner, name, full_name, is_private, default_branch, installation_id,
-           storage_prefix, token_hash, token_prefix, check_context, created_by, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           id, github_repo_id, owner, name, full_name, is_private, visibility_checked_at,
+           default_branch, installation_id, storage_prefix, token_hash, token_prefix,
+           check_context, created_by, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
         .bind(
           projectId,
+          access.repoId,
           owner,
           name,
           fullName,
           access.isPrivate ? 1 : 0,
+          nowSec,
           access.defaultBranch,
           installationId,
           storagePrefix,
@@ -704,7 +867,7 @@ export async function handleRequest(
       // DELETE /api/projects/:owner/:repo
       if ((rest === "" || rest === "/") && method === "DELETE") {
         requireCsrfAndSameOrigin(request);
-        await ensureProjectAccess(env, project, user, "admin");
+        await ensureProjectAccess(env, project, user, "manage");
         await env.DB.prepare("DELETE FROM projects WHERE id = ?").bind(project.id).run();
         return json(200, { deleted: true });
       }
@@ -712,7 +875,7 @@ export async function handleRequest(
       // POST /api/projects/:owner/:repo/rotate-token
       if (rest === "/rotate-token" && method === "POST") {
         requireCsrfAndSameOrigin(request);
-        await ensureProjectAccess(env, project, user, "admin");
+        await ensureProjectAccess(env, project, user, "manage");
         const rawToken = randomToken("sd_proj_", 24);
         const tokenHash = await sha256Hex(rawToken);
         const tokenPrefix = rawToken.slice(0, 14);
@@ -722,7 +885,7 @@ export async function handleRequest(
         return json(200, { project_token: rawToken, token_prefix: tokenPrefix });
       }
 
-      // POST /api/projects/:owner/:repo/sync (backfill D1 build index from R2 & refresh installation_id)
+      // POST /api/projects/:owner/:repo/sync (backfill D1 build index from R2, refresh installation_id, retry unsynced latest build)
       if (rest === "/sync" && method === "POST") {
         requireCsrfAndSameOrigin(request);
         await ensureProjectAccess(env, project, user, "review");
@@ -731,21 +894,51 @@ export async function handleRequest(
           await env.DB.prepare("UPDATE projects SET installation_id = ? WHERE id = ?")
             .bind(instId, project.id)
             .run();
+          project.installation_id = instId;
         }
         const ids = (await store.listBuildIds()).reverse().slice(0, 25);
         let synced = 0;
+        let latestFinalized: LoadedBuild | null = null;
         for (const id of ids) {
           try {
             const loaded = await store.loadBuild(id);
             if (loaded) {
               await indexBuildInD1(env, project, loaded);
+              if (!latestFinalized && loaded.summary) latestFinalized = loaded;
               synced++;
             }
           } catch {
             // Skip corrupt historical build.
           }
         }
-        return json(200, { synced, installation_id: instId ?? project.installation_id });
+        let github_retried = false;
+        if (latestFinalized) {
+          const row = await env.DB.prepare(
+            "SELECT check_run_id, comment_id, github_sync_status FROM builds WHERE project_id = ? AND build_id = ?",
+          )
+            .bind(project.id, latestFinalized.header.id)
+            .first<{
+              check_run_id: number | null;
+              comment_id: number | null;
+              github_sync_status: string | null;
+            }>();
+          if (row && row.github_sync_status !== "synced") {
+            github_retried = true;
+            await syncProjectBuildToGithub({
+              env,
+              project,
+              build: latestFinalized,
+              existingCheckRunId: row.check_run_id,
+              existingCommentId: row.comment_id,
+              reportUrl: buildUrlFor(publicOriginOf(request, env), project, latestFinalized.header.id),
+            });
+          }
+        }
+        return json(200, {
+          synced,
+          installation_id: instId ?? project.installation_id,
+          github_retried,
+        });
       }
 
       // GET /api/projects/:owner/:repo/builds
@@ -789,11 +982,43 @@ export async function handleRequest(
         const buildId = decodeSegment(buildDetailMatch[1]!);
         const loaded = await store.loadBuild(buildId);
         if (!loaded) return json(404, { error: `build ${buildId} not found` });
+        const meta = await env.DB.prepare(
+          "SELECT github_sync_status, github_sync_error FROM builds WHERE project_id = ? AND build_id = ?",
+        )
+          .bind(project.id, buildId)
+          .first<{ github_sync_status: string | null; github_sync_error: string | null }>();
         const blobBase = `/api/projects/${encodeURIComponent(project.owner)}/${encodeURIComponent(project.name)}/blobs`;
         return json(200, {
           ...buildDetail(loaded, (id) => `${blobBase}/${id}`),
+          github_sync_status: meta?.github_sync_status ?? null,
+          github_sync_error: meta?.github_sync_error ?? null,
           permissions: perms,
         });
+      }
+
+      // POST /api/projects/:owner/:repo/builds/:id/sync-github
+      const syncGithubMatch = /^\/builds\/([^/]+)\/sync-github$/.exec(rest);
+      if (syncGithubMatch && method === "POST") {
+        requireCsrfAndSameOrigin(request);
+        await ensureProjectAccess(env, project, user, "review");
+        const buildId = decodeSegment(syncGithubMatch[1]!);
+        const loaded = await store.loadBuild(buildId);
+        if (!loaded) return json(404, { error: `build ${buildId} not found` });
+        await indexBuildInD1(env, project, loaded);
+        const existing = await env.DB.prepare(
+          "SELECT check_run_id, comment_id FROM builds WHERE project_id = ? AND build_id = ?",
+        )
+          .bind(project.id, buildId)
+          .first<{ check_run_id: number | null; comment_id: number | null }>();
+        const github = await syncProjectBuildToGithub({
+          env,
+          project,
+          build: loaded,
+          existingCheckRunId: existing?.check_run_id,
+          existingCommentId: existing?.comment_id,
+          reportUrl: buildUrlFor(publicOriginOf(request, env), project, buildId),
+        });
+        return json(200, { github });
       }
 
       // POST /api/projects/:owner/:repo/builds/:id/reviews
@@ -849,17 +1074,34 @@ export async function handleRequest(
         );
         await indexBuildInD1(env, project, outcome.build);
 
+        // Reconcile concurrent reviews before publishing to GitHub so an older fold never wins.
+        let latestBuild = outcome.build;
+        const myLastReview =
+          latestBuild.reviews.length > 0
+            ? latestBuild.reviews[latestBuild.reviews.length - 1]!.id
+            : "";
         const existing = await env.DB.prepare(
-          "SELECT check_run_id, comment_id FROM builds WHERE project_id = ? AND build_id = ?",
+          "SELECT check_run_id, comment_id, last_review_id FROM builds WHERE project_id = ? AND build_id = ?",
         )
           .bind(project.id, buildId)
-          .first<{ check_run_id: number | null; comment_id: number | null }>();
+          .first<{
+            check_run_id: number | null;
+            comment_id: number | null;
+            last_review_id: string | null;
+          }>();
+        if (existing?.last_review_id && existing.last_review_id > myLastReview) {
+          const refreshed = await store.loadBuild(buildId);
+          if (refreshed) {
+            latestBuild = refreshed;
+            await indexBuildInD1(env, project, latestBuild);
+          }
+        }
 
         const origin = publicOriginOf(request, env);
         const github = await syncProjectBuildToGithub({
           env,
           project,
-          build: outcome.build,
+          build: latestBuild,
           existingCheckRunId: existing?.check_run_id,
           existingCommentId: existing?.comment_id,
           reportUrl: buildUrlFor(origin, project, buildId),
@@ -868,7 +1110,7 @@ export async function handleRequest(
         const blobBase = `/api/projects/${encodeURIComponent(project.owner)}/${encodeURIComponent(project.name)}/blobs`;
         return json(201, {
           event: outcome.event,
-          build: buildDetail(outcome.build, (id) => `${blobBase}/${id}`),
+          build: buildDetail(latestBuild, (id) => `${blobBase}/${id}`),
           github,
         });
       }
@@ -881,8 +1123,8 @@ export async function handleRequest(
         const obj = await store.getBlob(blobId);
         if (!obj) return json(404, { error: `blob ${blobId} not found` });
         const cache = project.is_private
-          ? "private, max-age=3600"
-          : "public, max-age=31536000, immutable";
+          ? "private, no-store"
+          : "private, max-age=60, must-revalidate";
         return withSecurityHeaders(
           new Response(obj.body, {
             status: 200,

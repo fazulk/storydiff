@@ -120,9 +120,47 @@ runs:
         echo "::error title=storydiff::Refusing pull_request_target because its default checkout is the base branch, not the pull request head. Trigger this action on pull_request instead."
         exit 3
 
+    - name: Validate Cloud configuration
+      id: cloud
+      shell: bash
+      env:
+        PROJECT_TOKEN: ${{ inputs.project-token }}
+        CLOUD_URL: ${{ inputs.cloud-url }}
+        PR_HEAD_FORK: ${{ github.event.pull_request.head.repo.fork }}
+        PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+      run: |
+        if [ -z "$PROJECT_TOKEN" ] && [ -z "$CLOUD_URL" ]; then
+          echo "enabled=false" >> "$GITHUB_OUTPUT"
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        if [ -z "$CLOUD_URL" ]; then
+          echo "::error title=storydiff::project-token requires cloud-url (for example https://storydiff.example.com)"
+          exit 3
+        fi
+        case "$CLOUD_URL" in
+          https://*|http://localhost|http://localhost:*|http://localhost/*|http://127.0.0.1|http://127.0.0.1:*|http://127.0.0.1/*|http://\[::1\]|http://\[::1\]:*|http://\[::1\]/*) ;;
+          *)
+            echo "::error title=storydiff::cloud-url must use https:// (http:// is only allowed for loopback hosts)"
+            exit 3
+            ;;
+        esac
+        if [ -z "$PROJECT_TOKEN" ]; then
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && { [ "$PR_HEAD_FORK" = true ] || { [ -n "$PR_HEAD_REPO" ] && [ "$PR_HEAD_REPO" != "$GITHUB_REPOSITORY" ]; }; }; then
+            echo "::warning title=storydiff::Skipping Storydiff Cloud capture on fork pull request because STORYDIFF_PROJECT_TOKEN is not exposed to forks."
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "::error title=storydiff::cloud-url is set but project-token is empty. Add STORYDIFF_PROJECT_TOKEN to repository secrets."
+          exit 3
+        fi
+        echo "enabled=true" >> "$GITHUB_OUTPUT"
+        echo "skip=false" >> "$GITHUB_OUTPUT"
+
     - name: Hash storydiff source
       id: bin-key
-      if: inputs.storydiff-bin == ''
+      if: steps.cloud.outputs.skip != 'true' && inputs.storydiff-bin == ''
       shell: bash
       run: |
         hash=$(
@@ -134,14 +172,14 @@ runs:
 
     - name: Restore storydiff binary
       id: bin-cache
-      if: inputs.storydiff-bin == ''
+      if: steps.cloud.outputs.skip != 'true' && inputs.storydiff-bin == ''
       uses: actions/cache/restore@v4
       with:
         path: ${{ runner.temp }}/storydiff-bin
         key: ${{ steps.bin-key.outputs.key }}
 
     - name: Build storydiff
-      if: inputs.storydiff-bin == '' && steps.bin-cache.outputs.cache-hit != 'true'
+      if: steps.cloud.outputs.skip != 'true' && inputs.storydiff-bin == '' && steps.bin-cache.outputs.cache-hit != 'true'
       shell: bash
       run: |
         export CARGO_TARGET_DIR="$RUNNER_TEMP/storydiff-target"
@@ -150,7 +188,7 @@ runs:
         cp "$CARGO_TARGET_DIR/release/storydiff" "$RUNNER_TEMP/storydiff-bin/storydiff"
 
     - name: Save storydiff binary
-      if: inputs.storydiff-bin == '' && steps.bin-cache.outputs.cache-hit != 'true'
+      if: steps.cloud.outputs.skip != 'true' && inputs.storydiff-bin == '' && steps.bin-cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@v4
       with:
         path: ${{ runner.temp }}/storydiff-bin
@@ -158,6 +196,7 @@ runs:
 
     - name: Locate storydiff
       id: bin
+      if: steps.cloud.outputs.skip != 'true'
       shell: bash
       env:
         INPUT_BIN: ${{ inputs.storydiff-bin }}
@@ -171,7 +210,7 @@ runs:
 
     - name: Restore storydiff store
       id: store-cache
-      if: inputs.cache-store == 'true' && inputs.project-token == '' && !startsWith(inputs.store, 's3://') && !startsWith(inputs.store, 'https://') && !startsWith(inputs.store, 'http://')
+      if: steps.cloud.outputs.skip != 'true' && steps.cloud.outputs.enabled != 'true' && inputs.cache-store == 'true' && !startsWith(inputs.store, 's3://') && !startsWith(inputs.store, 'https://') && !startsWith(inputs.store, 'http://')
       uses: actions/cache/restore@v4
       with:
         path: ${{ inputs.store }}
@@ -181,7 +220,7 @@ runs:
           storydiff-store-${{ runner.os }}-${{ github.event.repository.default_branch }}-
 
     - name: Build Storybook
-      if: inputs.storybook-build-cmd != ''
+      if: steps.cloud.outputs.skip != 'true' && inputs.storybook-build-cmd != ''
       shell: bash
       env:
         BUILD_CMD: ${{ inputs.storybook-build-cmd }}
@@ -189,6 +228,7 @@ runs:
 
     - name: Run storydiff
       id: run
+      if: steps.cloud.outputs.skip != 'true'
       shell: bash
       env:
         STORYDIFF: ${{ steps.bin.outputs.path }}
@@ -300,7 +340,7 @@ runs:
         fi
 
     - name: Save storydiff store
-      if: inputs.cache-store == 'true' && inputs.project-token == '' && !startsWith(inputs.store, 's3://') && !startsWith(inputs.store, 'https://') && !startsWith(inputs.store, 'http://') && steps.run.outputs.build-id != '' && github.event_name == 'push'
+      if: steps.cloud.outputs.skip != 'true' && steps.cloud.outputs.enabled != 'true' && inputs.cache-store == 'true' && !startsWith(inputs.store, 's3://') && !startsWith(inputs.store, 'https://') && !startsWith(inputs.store, 'http://') && steps.run.outputs.build-id != '' && github.event_name == 'push'
       uses: actions/cache/save@v4
       with:
         path: ${{ inputs.store }}
@@ -308,14 +348,12 @@ runs:
 
     - name: Export storydiff report
       id: report
-      if: inputs.upload-report == 'true' && inputs.project-token == '' && steps.run.outputs.build-id != ''
+      if: steps.cloud.outputs.skip != 'true' && steps.cloud.outputs.enabled != 'true' && steps.run.outputs.build-id != ''
       shell: bash
       env:
         STORYDIFF: ${{ steps.bin.outputs.path }}
         BUILD_ID: ${{ steps.run.outputs.build-id }}
         STORE: ${{ inputs.store }}
-        PROJECT_TOKEN: ${{ inputs.project-token }}
-        CLOUD_URL: ${{ inputs.cloud-url }}
         S3_ENDPOINT: ${{ inputs.s3-endpoint }}
         S3_REGION: ${{ inputs.s3-region }}
       run: |
@@ -337,7 +375,7 @@ runs:
         if-no-files-found: warn
 
     - name: Report to GitHub
-      if: inputs.project-token == '' && steps.run.outputs.build-id != ''
+      if: steps.cloud.outputs.skip != 'true' && steps.cloud.outputs.enabled != 'true' && steps.run.outputs.build-id != ''
       shell: bash
       env:
         STORYDIFF: ${{ steps.bin.outputs.path }}
@@ -397,6 +435,7 @@ runs:
         fi
 
     - name: Exit with the storydiff run code
+      if: steps.cloud.outputs.skip != 'true'
       shell: bash
       env:
         CODE: ${{ steps.run.outputs.exit-code }}
