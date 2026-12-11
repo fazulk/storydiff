@@ -227,7 +227,6 @@
     const channel = state.channel;
     if (!channel) throw new AgentError('navigate', 'Storybook channel is not available');
     if (api.indexInvalidated) throw new AgentError('render', 'Storybook index was invalidated (HMR) during the run');
-    resetPage();
 
     const globals = { ...state.initialGlobals, ...spec.globals };
     const globalsJson = stableJson(globals);
@@ -235,8 +234,11 @@
     const adoptsColdRender = state.currentStoryId === null && urlStoryId === spec.storyId;
     let since;
     if (adoptsColdRender) {
+      // A fresh page is already pristine, and its story may have played already: resetting
+      // here would blur the element that play() focused.
       since = 0;
     } else {
+      resetPage();
       state.events.length = 0;
       let rerendersCurrent = false;
       if (state.argsDirty && state.currentStoryId) {
