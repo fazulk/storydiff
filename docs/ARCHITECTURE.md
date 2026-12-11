@@ -105,10 +105,10 @@ Effective config merges `defaults -> project config -> parameters.chromatic -> p
 
 ## 3. Workspace layout and core domain types
 
-Six crates with strictly downward dependencies:
+Seven crates with strictly downward dependencies:
 
 ```
-storydiff-cli ──► storydiff-engine ──► { storydiff-capture, storydiff-store, storydiff-image } ──► storydiff-core
+storydiff-cli ──► storydiff-server ──► storydiff-engine ──► { storydiff-capture, storydiff-store, storydiff-image } ──► storydiff-core
 ```
 
 - `crates/storydiff-core`. Branded IDs (`Digest`, `BlobId`, `PixelHash`, `StoryId`, `ModeName`, `BuildId`, `EventId`, `SnapshotKey`), config structs, data-carrying `Verdict` enum, `BuildHeader`, `ShardResult`, `BuildSummary`, pinned `ReviewEvent`, pure `effective_baseline` and `build_status` fold functions. Zero I/O, zero async.
@@ -116,7 +116,8 @@ storydiff-cli ──► storydiff-engine ──► { storydiff-capture, storydif
 - `crates/storydiff-store`. Create-only `ObjectStore` trait, atomic local `FsObjectStore`, content-addressed blobs, deterministic diff cache, sharded build read/write, append-only review events, derived baselines, git ancestry helper, and `fsck` integrity checker.
 - `crates/storydiff-capture`. Embedded static HTTP server, Storybook index discovery, Chrome/headless-shell discovery and launch, typed raw CDP client over `tokio-tungstenite`, embedded `agent.js`, and isolated worker tab pool.
 - `crates/storydiff-engine`. Library entrypoint orchestrating discovery, baseline resolution, bounded capture-to-rayon diff pipeline, hybrid cold confirmation, and store persistence.
-- `crates/storydiff-cli`. Thin CLI wrapper (`run`, `diff`, `stories`, `review`, `show`, `build create`, `finalize`, `browser`, `fsck`, `bench`) with JSON stdout, stderr logs, and stable exit codes.
+- `crates/storydiff-server`. Phase 2 review server: an axum JSON API over the store, an embedded zero-build visual diff UI (side by side, swipe, diff overlay, onion skin), and a static HTML report exporter. Every response folds decisions with `effective_decision` and `build_status`, and every review goes through `storydiff_engine::append_review`, so the store stays the only source of truth.
+- `crates/storydiff-cli`. Thin CLI wrapper (`run`, `diff`, `stories`, `review`, `show`, `build create`, `finalize`, `browser`, `fsck`, `bench`, `serve`, `report`) with JSON stdout, stderr logs, and stable exit codes.
 
 ## 4. Fast pixel comparison engine
 
@@ -171,5 +172,7 @@ The build header pins what every shard must agree on:
 - `storydiff browser path` — locate installed headless Chromium or Chrome and print version metadata.
 - `storydiff fsck` — verify store integrity (every manifest, shard, and referenced blob).
 - `storydiff bench` — deterministic pixel diff benchmark on synthetic and real pairs.
+- `storydiff serve` — review UI and HTTP API on `127.0.0.1:7700` (`--host`, `--port`, `--read-only`, `--api-token` or `STORYDIFF_API_TOKEN`, `--reviewer`, `--open`). Review writes need the `X-Storydiff-Request: 1` header and a same-origin caller, and a loopback server refuses requests that name a non-loopback host.
+- `storydiff report [BUILD]` — write a self-contained, read-only HTML report (`--out`, default `storydiff-report`) that opens from `file://` and shows the CLI commands to approve it.
 
 Exit codes: `0` passed or accepted, `1` changes pending or rejected, `2` one or more stories errored, `3` usage or configuration error, `4` infrastructure error.

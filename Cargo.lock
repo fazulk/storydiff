@@ -1613,6 +1613,7 @@ dependencies = [
  "storydiff-core",
  "storydiff-engine",
  "storydiff-image",
+ "storydiff-server",
  "storydiff-store",
  "tempfile",
  "thiserror",

@@ -12,6 +12,7 @@ storydiff-image.workspace = true
 storydiff-store.workspace = true
 storydiff-capture.workspace = true
 storydiff-engine.workspace = true
+storydiff-server.workspace = true
 clap.workspace = true
 tokio.workspace = true
 serde.workspace = true

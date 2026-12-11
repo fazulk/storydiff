@@ -1,7 +1,9 @@
 mod args;
 mod bench;
 
+use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
 
 use clap::Parser;
 use serde_json::{Value, json};
@@ -11,12 +13,13 @@ use storydiff_engine::{
     discover_stories, finalize_build, latest_build, run, show_build,
 };
 use storydiff_image::{ImageError, compare_pair_png};
+use storydiff_server::{ServerConfig, ServerError, export_static_report};
 use storydiff_store::{LocalGit, Store};
 use tracing_subscriber::EnvFilter;
 
 use crate::args::{
     BrowserCommand, BuildCommand, BuildCreateArgs, BuildRef, Cli, Command, DiffArgs, FinalizeArgs,
-    ReviewArgs, ReviewDecision, RunArgs, ShowArgs, StoreArgs, StoriesArgs,
+    ReportArgs, ReviewArgs, ReviewDecision, RunArgs, ServeArgs, ShowArgs, StoreArgs, StoriesArgs,
 };
 
 struct Failure {
@@ -52,6 +55,15 @@ impl From<EngineError> for Failure {
 impl From<storydiff_store::StoreError> for Failure {
     fn from(err: storydiff_store::StoreError) -> Self {
         EngineError::from(err).into()
+    }
+}
+
+impl From<ServerError> for Failure {
+    fn from(err: ServerError) -> Self {
+        Self {
+            code: err.exit_code(),
+            message: err.to_string(),
+        }
     }
 }
 
@@ -101,6 +113,8 @@ async fn dispatch(command: Command) -> Outcome {
         Command::Browser(BrowserCommand::Path { chrome, json }) => browser_cmd(chrome, json),
         Command::Fsck(args) => fsck_cmd(args).await,
         Command::Bench(args) => bench::run(&args),
+        Command::Serve(args) => serve_cmd(args).await,
+        Command::Report(args) => report_cmd(args).await,
     }
 }
 
@@ -112,6 +126,10 @@ async fn open_store(path: &Path, create: bool) -> Result<Store, Failure> {
         )));
     }
     Ok(Store::open_fs(path).await?)
+}
+
+fn env_user() -> Option<String> {
+    std::env::var("USER").ok().filter(|u| !u.is_empty())
 }
 
 fn local_git() -> Option<LocalGit> {
@@ -301,7 +319,7 @@ async fn review_cmd(args: ReviewArgs) -> Outcome {
         kind: ReviewerKind::Human,
         name: args
             .reviewer
-            .or_else(|| std::env::var("USER").ok().filter(|u| !u.is_empty()))
+            .or_else(env_user)
             .unwrap_or_else(|| "cli".into()),
     };
     let keys = (!args.all).then_some(args.key.as_slice());
@@ -453,4 +471,93 @@ async fn fsck_cmd(args: StoreArgs) -> Outcome {
     } else {
         ExitCode::Infrastructure
     })
+}
+
+async fn serve_cmd(args: ServeArgs) -> Outcome {
+    let store = open_store(&args.store, false).await?;
+    let api_token = args
+        .api_token
+        .or_else(|| std::env::var("STORYDIFF_API_TOKEN").ok())
+        .filter(|t| !t.is_empty());
+    let exposed = !args.host.is_loopback();
+    if exposed && !args.read_only && api_token.is_none() {
+        eprintln!(
+            "warning: anyone who can reach {} can review builds; pass --api-token or --read-only",
+            args.host
+        );
+    }
+    let config = ServerConfig {
+        read_only: args.read_only,
+        api_token,
+        default_reviewer: args.reviewer.or_else(env_user),
+    };
+    let server = storydiff_server::serve(
+        Arc::new(store),
+        SocketAddr::new(args.host, args.port),
+        config,
+    )
+    .await?;
+    let url = format!("http://{}/", server.addr());
+    println!("storydiff review UI listening on {url}");
+    if args.open {
+        open_browser(&url);
+    }
+    server.run_until_shutdown(shutdown_signal()).await?;
+    Ok(ExitCode::Passed)
+}
+
+fn open_browser(url: &str) {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(windows) {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    if let Err(err) = std::process::Command::new(opener).arg(url).spawn() {
+        eprintln!("warning: cannot open a browser with {opener}: {err}");
+    }
+}
+
+async fn shutdown_signal() {
+    let interrupt = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut stream) => {
+                stream.recv().await;
+            }
+            Err(_) => std::future::pending().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = interrupt => {}
+        () = terminate => {}
+    }
+}
+
+async fn report_cmd(args: ReportArgs) -> Outcome {
+    let store = open_store(&args.store.store, false).await?;
+    let build = resolve_build(&store, args.build).await?;
+    let report = export_static_report(&store, &build, &args.out).await?;
+    let index = report.out_dir.join("index.html");
+    if args.store.json {
+        let mut value = json!(report);
+        value["index_html"] = json!(index);
+        print_json(&value);
+    } else {
+        println!("{}", index.display());
+        eprintln!(
+            "report for build {} ({}) with {} images",
+            report.build,
+            report.status.as_str(),
+            report.blobs_copied
+        );
+    }
+    Ok(ExitCode::Passed)
 }

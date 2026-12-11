@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -47,6 +48,10 @@ pub enum Command {
     Fsck(StoreArgs),
     /// Time the pixel pipeline on synthetic images.
     Bench(BenchArgs),
+    /// Serve the review UI and HTTP API over a store.
+    Serve(ServeArgs),
+    /// Export a build as a self-contained static HTML report.
+    Report(ReportArgs),
 }
 
 #[derive(Debug, Args)]
@@ -372,6 +377,43 @@ pub struct BenchArgs {
     /// Print JSON to stdout.
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ServeArgs {
+    /// Store directory.
+    #[arg(long, default_value = ".storydiff")]
+    pub store: PathBuf,
+    /// Address to listen on; anything but loopback exposes the store to the network.
+    #[arg(long, default_value = "127.0.0.1")]
+    pub host: IpAddr,
+    /// Port to listen on; 0 picks a free one.
+    #[arg(long, default_value_t = 7700)]
+    pub port: u16,
+    /// Refuse review writes.
+    #[arg(long = "read-only")]
+    pub read_only: bool,
+    /// Require `Authorization: Bearer <token>` on review writes [env: STORYDIFF_API_TOKEN].
+    #[arg(long = "api-token")]
+    pub api_token: Option<String>,
+    /// Reviewer recorded when a review names none [default: $USER].
+    #[arg(long)]
+    pub reviewer: Option<String>,
+    /// Open the UI in the default browser.
+    #[arg(long)]
+    pub open: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ReportArgs {
+    /// Build id, or `latest`.
+    #[arg(default_value = "latest", value_parser = parse_build_ref)]
+    pub build: BuildRef,
+    #[command(flatten)]
+    pub store: StoreArgs,
+    /// Directory to write the report into.
+    #[arg(long, default_value = "storydiff-report")]
+    pub out: PathBuf,
 }
 
 #[derive(Debug, Clone, Copy)]
