@@ -1,0 +1,11 @@
+.git
+.audit
+.storydiff
+target
+**/node_modules
+**/storybook-static
+.github
+docs
+fixtures
+*.md
+action.yml

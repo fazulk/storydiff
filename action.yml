@@ -1,0 +1,322 @@
+name: storydiff visual regression
+description: Capture every Storybook story in Chromium, diff each snapshot against its accepted baseline, and report the build on the pull request.
+branding:
+  icon: eye
+  color: purple
+
+inputs:
+  storybook-dir:
+    description: Static Storybook build directory to capture.
+    default: storybook-static
+  storybook-url:
+    description: URL of a running Storybook. Takes precedence over storybook-dir.
+    default: ""
+  storybook-build-cmd:
+    description: Command that builds the Storybook first, such as `npm run build-storybook`.
+    default: ""
+  store:
+    description: Store directory, or `s3://bucket/prefix`.
+    default: .storydiff
+  s3-endpoint:
+    description: S3-compatible endpoint for MinIO or R2. Credentials come from AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.
+    default: ""
+  s3-region:
+    description: S3 region.
+    default: ""
+  baseline:
+    description: "`auto`, `none`, `branch:<name>`, or `build:<id>`."
+    default: auto
+  only:
+    description: Story globs to capture, one per line.
+    default: ""
+  skip:
+    description: Story globs to leave out, one per line.
+    default: ""
+  viewport:
+    description: Default viewport as WIDTHxHEIGHT[@DPR].
+    default: 1200x900@1
+  concurrency:
+    description: Browser tabs capturing in parallel. Empty uses the CPU count, at most 8.
+    default: ""
+  nav:
+    description: "`hybrid` or `cold`."
+    default: hybrid
+  threshold:
+    description: YIQ color distance above which a pixel counts as changed, 0 to 1.
+    default: "0.063"
+  accept-on-default-branch:
+    description: Accept every change on pushes to the default branch, so they become the next baseline.
+    default: "true"
+  exit-zero-on-changes:
+    description: Exit 0 when the only problem is pending or rejected changes.
+    default: "false"
+  upload-report:
+    description: Upload the static HTML report as a workflow artifact.
+    default: "true"
+  report-artifact-name:
+    description: Name of the report artifact.
+    default: storydiff-report
+  comment-on-pr:
+    description: "Create or update one storydiff comment on the pull request. Needs `pull-requests: write`."
+    default: "true"
+  create-check-run:
+    description: "Create a storydiff check run on the commit. Needs `checks: write`."
+    default: "false"
+  cache-store:
+    description: Restore and save a local store directory with actions/cache. Ignored for s3:// stores.
+    default: "true"
+  storydiff-bin:
+    description: Path to a prebuilt storydiff binary. Empty builds it from this action's source and caches it.
+    default: ""
+  chrome-path:
+    description: Chromium or chrome-headless-shell binary. Empty searches the usual locations.
+    default: ""
+  github-token:
+    description: Token for PR comments and check runs.
+    default: ${{ github.token }}
+
+outputs:
+  build-id:
+    description: The recorded build id. Empty when storydiff could not record a build.
+    value: ${{ steps.run.outputs.build-id }}
+  status:
+    description: passed, accepted, pending, rejected, failed, or incomplete.
+    value: ${{ steps.run.outputs.status }}
+  exit-code:
+    description: The `storydiff run` exit code, 0 to 4.
+    value: ${{ steps.run.outputs.exit-code }}
+  changed-count:
+    description: Snapshots that changed.
+    value: ${{ steps.run.outputs.changed-count }}
+  new-count:
+    description: Snapshots with no baseline.
+    value: ${{ steps.run.outputs.new-count }}
+  errored-count:
+    description: Snapshots that failed to capture.
+    value: ${{ steps.run.outputs.errored-count }}
+  report-dir:
+    description: Directory holding the static HTML report.
+    value: ${{ steps.report.outputs.report-dir }}
+
+runs:
+  using: composite
+  steps:
+    - name: Hash storydiff source
+      id: bin-key
+      if: inputs.storydiff-bin == ''
+      shell: bash
+      run: |
+        hash=$(
+          cd "$GITHUB_ACTION_PATH"
+          find Cargo.toml Cargo.lock crates -type f -not -path '*/target/*' -print0 \
+            | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1
+        )
+        echo "key=storydiff-bin-${RUNNER_OS}-${RUNNER_ARCH}-${hash}" >> "$GITHUB_OUTPUT"
+
+    - name: Restore storydiff binary
+      id: bin-cache
+      if: inputs.storydiff-bin == ''
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ runner.temp }}/storydiff-bin
+        key: ${{ steps.bin-key.outputs.key }}
+
+    - name: Build storydiff
+      if: inputs.storydiff-bin == '' && steps.bin-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        export CARGO_TARGET_DIR="$RUNNER_TEMP/storydiff-target"
+        cargo build --release --locked --manifest-path "$GITHUB_ACTION_PATH/Cargo.toml" --bin storydiff
+        mkdir -p "$RUNNER_TEMP/storydiff-bin"
+        cp "$CARGO_TARGET_DIR/release/storydiff" "$RUNNER_TEMP/storydiff-bin/storydiff"
+
+    - name: Save storydiff binary
+      if: inputs.storydiff-bin == '' && steps.bin-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ runner.temp }}/storydiff-bin
+        key: ${{ steps.bin-key.outputs.key }}
+
+    - name: Locate storydiff
+      id: bin
+      shell: bash
+      env:
+        INPUT_BIN: ${{ inputs.storydiff-bin }}
+      run: |
+        bin="${INPUT_BIN:-$RUNNER_TEMP/storydiff-bin/storydiff}"
+        if [ ! -x "$bin" ]; then
+          echo "::error title=storydiff::$bin is not an executable storydiff binary"
+          exit 3
+        fi
+        echo "path=$bin" >> "$GITHUB_OUTPUT"
+
+    - name: Restore storydiff store
+      id: store-cache
+      if: inputs.cache-store == 'true' && !startsWith(inputs.store, 's3://')
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ inputs.store }}
+        key: storydiff-store-${{ runner.os }}-${{ github.ref_name }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: |
+          storydiff-store-${{ runner.os }}-${{ github.base_ref }}-
+          storydiff-store-${{ runner.os }}-${{ github.ref_name }}-
+          storydiff-store-${{ runner.os }}-${{ github.event.repository.default_branch }}-
+
+    - name: Build Storybook
+      if: inputs.storybook-build-cmd != ''
+      shell: bash
+      env:
+        BUILD_CMD: ${{ inputs.storybook-build-cmd }}
+      run: eval "$BUILD_CMD"
+
+    - name: Run storydiff
+      id: run
+      shell: bash
+      env:
+        STORYDIFF: ${{ steps.bin.outputs.path }}
+        STORYBOOK_DIR: ${{ inputs.storybook-dir }}
+        STORYBOOK_URL: ${{ inputs.storybook-url }}
+        STORE: ${{ inputs.store }}
+        S3_ENDPOINT: ${{ inputs.s3-endpoint }}
+        S3_REGION: ${{ inputs.s3-region }}
+        BASELINE: ${{ inputs.baseline }}
+        ONLY: ${{ inputs.only }}
+        SKIP: ${{ inputs.skip }}
+        VIEWPORT: ${{ inputs.viewport }}
+        CONCURRENCY: ${{ inputs.concurrency }}
+        NAV: ${{ inputs.nav }}
+        THRESHOLD: ${{ inputs.threshold }}
+        CHROME_PATH: ${{ inputs.chrome-path }}
+        ACCEPT_ON_DEFAULT: ${{ inputs.accept-on-default-branch }}
+        EXIT_ZERO_ON_CHANGES: ${{ inputs.exit-zero-on-changes }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      run: |
+        args=(run --json --store "$STORE" --viewport "$VIEWPORT" --nav "$NAV" --threshold "$THRESHOLD")
+        args+=(--storybook "${STORYBOOK_URL:-$STORYBOOK_DIR}")
+        [ -n "$S3_ENDPOINT" ] && args+=(--s3-endpoint "$S3_ENDPOINT")
+        [ -n "$S3_REGION" ] && args+=(--s3-region "$S3_REGION")
+        [ -n "$CONCURRENCY" ] && args+=(--concurrency "$CONCURRENCY")
+        [ -n "$CHROME_PATH" ] && args+=(--chrome "$CHROME_PATH")
+        [ "$EXIT_ZERO_ON_CHANGES" = true ] && args+=(--exit-zero-on-changes)
+        while IFS= read -r glob; do [ -n "$glob" ] && args+=(--only "$glob"); done <<< "$ONLY"
+        while IFS= read -r glob; do [ -n "$glob" ] && args+=(--skip "$glob"); done <<< "$SKIP"
+
+        baseline="$BASELINE"
+        case "$GITHUB_EVENT_NAME" in
+          pull_request | pull_request_target)
+            args+=(--pr "$PR_NUMBER" --branch "$GITHUB_HEAD_REF" --commit "$PR_HEAD_SHA")
+            if [ "$baseline" = auto ] && [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" = true ]; then
+              echo "::notice title=storydiff::Shallow checkout, so the baseline is the latest build of ${GITHUB_BASE_REF}. Check out with fetch-depth: 0 to match baselines by commit."
+              baseline="branch:${GITHUB_BASE_REF}"
+            fi
+            ;;
+          push)
+            if [ "$ACCEPT_ON_DEFAULT" = true ] && [ "$GITHUB_REF_NAME" = "$DEFAULT_BRANCH" ]; then
+              args+=(--accept)
+            fi
+            ;;
+        esac
+        args+=(--baseline "$baseline")
+
+        result="$RUNNER_TEMP/storydiff-run.json"
+        set +e
+        "$STORYDIFF" "${args[@]}" > "$result"
+        code=$?
+        set -e
+        echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+
+        filter='"build-id=\(.build)", "status=\(.status)",
+          "changed-count=\(.summary.counts.changed // 0)",
+          "new-count=\(.summary.counts.new // 0)",
+          "errored-count=\(.summary.counts.errored // 0)"'
+        if [ -s "$result" ]; then
+          if command -v jq > /dev/null; then
+            jq -r "$filter" "$result" >> "$GITHUB_OUTPUT"
+          else
+            python3 - "$result" >> "$GITHUB_OUTPUT" <<'PY'
+        import json, sys
+        run = json.load(open(sys.argv[1]))
+        counts = (run.get("summary") or {}).get("counts") or {}
+        print(f"build-id={run['build']}")
+        print(f"status={run['status']}")
+        for name in ("changed", "new", "errored"):
+            print(f"{name}-count={counts.get(name, 0)}")
+        PY
+          fi
+        fi
+
+    - name: Save storydiff store
+      if: inputs.cache-store == 'true' && !startsWith(inputs.store, 's3://') && steps.run.outputs.build-id != ''
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ inputs.store }}
+        key: ${{ steps.store-cache.outputs.cache-primary-key }}
+
+    - name: Export storydiff report
+      id: report
+      if: steps.run.outputs.build-id != ''
+      shell: bash
+      env:
+        STORYDIFF: ${{ steps.bin.outputs.path }}
+        BUILD_ID: ${{ steps.run.outputs.build-id }}
+        STORE: ${{ inputs.store }}
+        S3_ENDPOINT: ${{ inputs.s3-endpoint }}
+        S3_REGION: ${{ inputs.s3-region }}
+      run: |
+        args=(report "$BUILD_ID" --store "$STORE" --out "$RUNNER_TEMP/storydiff-report")
+        [ -n "$S3_ENDPOINT" ] && args+=(--s3-endpoint "$S3_ENDPOINT")
+        [ -n "$S3_REGION" ] && args+=(--s3-region "$S3_REGION")
+        if "$STORYDIFF" "${args[@]}"; then
+          echo "report-dir=$RUNNER_TEMP/storydiff-report" >> "$GITHUB_OUTPUT"
+        else
+          echo "::warning title=storydiff::Could not export the HTML report."
+        fi
+
+    - name: Upload storydiff report
+      if: inputs.upload-report == 'true' && steps.report.outputs.report-dir != ''
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.report-artifact-name }}
+        path: ${{ steps.report.outputs.report-dir }}
+        if-no-files-found: warn
+
+    - name: Report to GitHub
+      if: steps.run.outputs.build-id != ''
+      shell: bash
+      env:
+        STORYDIFF: ${{ steps.bin.outputs.path }}
+        BUILD_ID: ${{ steps.run.outputs.build-id }}
+        STORE: ${{ inputs.store }}
+        S3_ENDPOINT: ${{ inputs.s3-endpoint }}
+        S3_REGION: ${{ inputs.s3-region }}
+        COMMENT_ON_PR: ${{ inputs.comment-on-pr }}
+        CREATE_CHECK_RUN: ${{ inputs.create-check-run }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      run: |
+        args=(ci github "$BUILD_ID" --store "$STORE")
+        args+=(--report-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}")
+        [ -n "$S3_ENDPOINT" ] && args+=(--s3-endpoint "$S3_ENDPOINT")
+        [ -n "$S3_REGION" ] && args+=(--s3-region "$S3_REGION")
+        [ -n "${GITHUB_STEP_SUMMARY:-}" ] && args+=(--summary-file "$GITHUB_STEP_SUMMARY")
+        if [ -n "$GITHUB_TOKEN" ]; then
+          if [ -n "$PR_NUMBER" ] && [ "$COMMENT_ON_PR" = true ]; then
+            args+=(--post-comment)
+          fi
+          if [ "$CREATE_CHECK_RUN" = true ]; then
+            args+=(--check-run)
+            if [ -n "$PR_HEAD_SHA" ]; then args+=(--sha "$PR_HEAD_SHA"); fi
+          fi
+        fi
+        if ! "$STORYDIFF" "${args[@]}"; then
+          echo "::warning title=storydiff::Could not report to GitHub. Comments need pull-requests: write, check runs need checks: write, and pull requests from forks get a read-only token."
+        fi
+
+    - name: Exit with the storydiff run code
+      shell: bash
+      env:
+        CODE: ${{ steps.run.outputs.exit-code }}
+      run: exit "${CODE:-4}"
