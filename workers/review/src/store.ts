@@ -1,0 +1,240 @@
+import { SCHEMA_VERSION, buildStatus, computeSummary } from "./fold.ts";
+import type {
+  BuildHeader,
+  BuildSummary,
+  Decision,
+  LoadedBuild,
+  ReviewEvent,
+  Reviewer,
+  ReviewScope,
+  ShardResult,
+  SnapshotResult,
+} from "./types.ts";
+import { isValidDigest, isValidUlid, newUlid } from "./ulid.ts";
+
+export class StoreHttpError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export function normalizePrefix(raw?: string): string {
+  const trimmed = (raw ?? "").trim().replace(/^\/+|\/+$/g, "");
+  return trimmed ? `${trimmed}/` : "";
+}
+
+export class R2Store {
+  private readonly bucket: R2Bucket;
+  private readonly prefix: string;
+
+  constructor(bucket: R2Bucket, prefix?: string) {
+    this.bucket = bucket;
+    this.prefix = normalizePrefix(prefix);
+  }
+
+  private fullKey(rel: string): string {
+    return `${this.prefix}${rel}`;
+  }
+
+  private async listKeys(relPrefix: string): Promise<string[]> {
+    const fullPrefix = this.fullKey(relPrefix);
+    const keys: string[] = [];
+    let cursor: string | undefined;
+    for (;;) {
+      const page = await this.bucket.list({ prefix: fullPrefix, cursor });
+      for (const obj of page.objects) {
+        if (obj.key.startsWith(this.prefix)) {
+          keys.push(obj.key.slice(this.prefix.length));
+        }
+      }
+      if (!page.truncated) break;
+      cursor = page.cursor;
+      if (!cursor) break;
+    }
+    keys.sort();
+    return keys;
+  }
+
+  private async getJson<T>(relKey: string): Promise<T | null> {
+    const obj = await this.bucket.get(this.fullKey(relKey));
+    if (!obj) return null;
+    try {
+      return (await obj.json()) as T;
+    } catch (err) {
+      throw new StoreHttpError(500, `corrupt JSON at ${relKey}: ${String(err)}`);
+    }
+  }
+
+  async listBuildIds(): Promise<string[]> {
+    const fullPrefix = this.fullKey("builds/");
+    const ids = new Set<string>();
+    let cursor: string | undefined;
+    for (;;) {
+      const page = await this.bucket.list({
+        prefix: fullPrefix,
+        delimiter: "/",
+        cursor,
+      });
+      for (const dir of page.delimitedPrefixes ?? []) {
+        if (!dir.startsWith(fullPrefix)) continue;
+        const id = dir.slice(fullPrefix.length).replace(/\/$/, "");
+        if (isValidUlid(id)) ids.add(id);
+      }
+      for (const obj of page.objects) {
+        if (!obj.key.startsWith(fullPrefix) || !obj.key.endsWith("/header.json")) continue;
+        const id = obj.key.slice(fullPrefix.length, -"/header.json".length);
+        if (isValidUlid(id)) ids.add(id);
+      }
+      if (!page.truncated) break;
+      cursor = page.cursor;
+      if (!cursor) break;
+    }
+    return [...ids].sort();
+  }
+
+  async loadBuild(buildId: string): Promise<LoadedBuild | null> {
+    if (!isValidUlid(buildId)) {
+      throw new StoreHttpError(400, `invalid build id ${JSON.stringify(buildId)}`);
+    }
+    const header = await this.getJson<BuildHeader>(`builds/${buildId}/header.json`);
+    if (!header) return null;
+
+    // Read summary before shards to match storydiff-store's finalization ordering.
+    const summary = await this.getJson<BuildSummary>(`builds/${buildId}/summary.json`);
+
+    const [shardKeys, reviewKeys] = await Promise.all([
+      this.listKeys(`builds/${buildId}/shards/`),
+      this.listKeys(`reviews/${buildId}/`),
+    ]);
+
+    const shardResults = await Promise.all(
+      shardKeys
+        .filter((k) => k.endsWith(".json"))
+        .map((k) => this.getJson<ShardResult>(k)),
+    );
+    const shards = shardResults
+      .filter((s): s is ShardResult => s !== null && s.build === buildId)
+      .sort((a, b) => a.index - b.index);
+
+    if (summary && shards.length !== header.shard_count) {
+      throw new StoreHttpError(500, `build ${buildId} is missing shard files`);
+    }
+
+    const reviewResults = await Promise.all(
+      reviewKeys
+        .filter((k) => k.endsWith(".json"))
+        .map((k) => this.getJson<ReviewEvent>(k)),
+    );
+    const reviews = reviewResults
+      .filter((r): r is ReviewEvent => r !== null && r.build === buildId)
+      .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+
+    const rows: SnapshotResult[] = [];
+    for (const shard of shards) {
+      if (shard.count === header.shard_count && shard.index < shard.count) {
+        rows.push(...shard.rows);
+      }
+    }
+    rows.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+
+    const effectiveSummary = summary ?? computeSummary(header, shards);
+    const status = buildStatus(effectiveSummary, rows, reviews, header.accept_policy);
+
+    return {
+      header,
+      shards,
+      rows,
+      summary,
+      reviews,
+      status,
+    };
+  }
+
+  async appendReview(
+    buildId: string,
+    decision: Decision,
+    keys: readonly string[] | null,
+    reviewer: Reviewer,
+    comment: string | null,
+  ): Promise<{ event: ReviewEvent; build: LoadedBuild }> {
+    const build = await this.loadBuild(buildId);
+    if (!build) {
+      throw new StoreHttpError(404, `build ${buildId} not found`);
+    }
+
+    let scope: ReviewScope;
+    if (keys === null) {
+      if (!build.summary) {
+        throw new StoreHttpError(
+          400,
+          "cannot review --all on an incomplete build; finalize it first or pass explicit keys",
+        );
+      }
+      scope = { kind: "all" };
+    } else {
+      if (keys.length === 0) {
+        throw new StoreHttpError(400, "no snapshot keys to review");
+      }
+      const byKey = new Map<string, SnapshotResult>();
+      for (const row of build.rows) byKey.set(row.key, row);
+      const targets = keys.map((key) => {
+        const row = byKey.get(key);
+        if (!row) {
+          throw new StoreHttpError(400, `build ${buildId} has no snapshot ${key}`);
+        }
+        return {
+          key: row.key,
+          head: row.head?.pixels ?? null,
+        };
+      });
+      scope = { kind: "targets", targets };
+    }
+
+    let event: ReviewEvent | null = null;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const candidate: ReviewEvent = {
+        schema: SCHEMA_VERSION,
+        id: newUlid(),
+        build: buildId,
+        decision,
+        scope,
+        reviewer,
+        at: new Date().toISOString(),
+        comment,
+      };
+      const relKey = `reviews/${buildId}/${candidate.id}.json`;
+      const written = await this.bucket.put(
+        this.fullKey(relKey),
+        JSON.stringify(candidate),
+        {
+          onlyIf: { etagDoesNotMatch: "*" },
+          httpMetadata: { contentType: "application/json" },
+        },
+      );
+      if (written !== null) {
+        event = candidate;
+        break;
+      }
+    }
+    if (!event) {
+      throw new StoreHttpError(500, "could not allocate unique review event id");
+    }
+
+    // Reload after write so concurrent reviews fold into the returned state.
+    const reloaded = await this.loadBuild(buildId);
+    if (!reloaded) {
+      throw new StoreHttpError(404, `build ${buildId} not found after review`);
+    }
+    return { event, build: reloaded };
+  }
+
+  async getBlob(blobId: string): Promise<R2ObjectBody | null> {
+    if (!isValidDigest(blobId)) {
+      throw new StoreHttpError(400, `invalid blob id ${JSON.stringify(blobId)}`);
+    }
+    return this.bucket.get(this.fullKey(`blobs/${blobId.slice(0, 2)}/${blobId}.png`));
+  }
+}
