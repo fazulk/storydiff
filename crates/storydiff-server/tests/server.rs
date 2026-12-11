@@ -871,4 +871,49 @@ async fn static_report_is_self_contained() {
         missing,
         Err(ServerError::Store(StoreError::BuildNotFound(_)))
     ));
+
+    let stale = dir.join("assets/blobs/stale.png");
+    std::fs::write(&stale, b"old-build-image").unwrap();
+    export_static_report(&f.store, &f.complete, &dir)
+        .await
+        .unwrap();
+    assert!(!stale.exists(), "re-export must prune stale report blobs");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_out = out.path().join("sym-report");
+        std::fs::create_dir_all(&sym_out).unwrap();
+        let outside = out.path().join("outside.txt");
+        std::fs::write(&outside, b"keep").unwrap();
+        symlink(&outside, sym_out.join("index.html")).unwrap();
+        assert!(
+            export_static_report(&f.store, &f.complete, &sym_out)
+                .await
+                .is_err()
+        );
+        assert_eq!(read(&outside), b"keep");
+    }
+}
+
+#[tokio::test]
+async fn empty_configured_bearer_token_still_refuses_writes() {
+    let f = fixture().await;
+    let server = start(
+        f.store.clone(),
+        ServerConfig {
+            api_token: Some(String::new()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let response = server
+        .review(
+            f.complete,
+            json!({ "decision": "accept", "keys": [CHANGED] }),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }

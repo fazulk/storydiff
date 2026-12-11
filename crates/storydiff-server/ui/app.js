@@ -316,15 +316,17 @@
     return body;
   }
 
-  function postReview(body) {
+  function postReview(targetBuildId, body) {
     const headers = { 'Content-Type': 'application/json', 'X-Storydiff-Request': '1' };
     if (state.token) headers.Authorization = `Bearer ${state.token}`;
-    return api(`/api/builds/${encodeURIComponent(buildId())}/reviews`, {
+    return api(`/api/builds/${encodeURIComponent(targetBuildId)}/reviews`, {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
     });
   }
+
+  let buildLoadSeq = 0;
 
   async function loadBuilds() {
     const { builds } = await api('/api/builds');
@@ -332,7 +334,10 @@
   }
 
   async function loadBuild(id, preferKey) {
-    setBuild(await api(`/api/builds/${encodeURIComponent(id)}`), preferKey);
+    const seq = ++buildLoadSeq;
+    const detail = await api(`/api/builds/${encodeURIComponent(id)}`);
+    if (seq !== buildLoadSeq) return;
+    setBuild(detail, preferKey);
   }
 
   function setBuild(detail, preferKey) {
@@ -350,28 +355,35 @@
   }
 
 
-  async function submitReview(decision, keys, { advance = false, label } = {}) {
+  async function submitReview(decision, keys, { advance = false, label, targetBuildId, requestBody } = {}) {
     if (!canReview() || state.busy || !keys.length) return;
+    const target = targetBuildId || buildId();
+    if (!target) return;
     const before = visibleRows().map((r) => r.key);
     const index = before.indexOf(state.key);
+    const body = requestBody || {
+      decision,
+      keys,
+      ...(state.reviewer.trim() ? { reviewer: state.reviewer.trim() } : {}),
+      ...(state.comment.trim() ? { comment: state.comment.trim() } : {}),
+    };
     state.busy = true;
     renderTopbar();
     renderReviewButtons();
     let retry = false;
     try {
-      const body = { decision, keys };
-      if (state.reviewer.trim()) body.reviewer = state.reviewer.trim();
-      if (state.comment.trim()) body.comment = state.comment.trim();
-      const result = await postReview(body);
-      state.comment = '';
-      const current = state.key;
-      state.build = result.build;
+      const result = await postReview(target, body);
       syncListItem(result.build);
-      if (advance) {
-        const after = new Set(visibleRows().map((r) => r.key));
-        const next = before.slice(index + 1).find((k) => after.has(k));
-        state.key = next || (after.has(current) ? current : [...after].pop() || current);
-        state.focusRegion = null;
+      if (buildId() === target) {
+        state.comment = '';
+        const current = state.key;
+        state.build = result.build;
+        if (advance) {
+          const after = new Set(visibleRows().map((r) => r.key));
+          const next = before.slice(index + 1).find((k) => after.has(k));
+          state.key = next || (after.has(current) ? current : [...after].pop() || current);
+          state.focusRegion = null;
+        }
       }
       toast(`${EVENT_VERB[decision][0].toUpperCase()}${EVENT_VERB[decision].slice(1)} ${label}`, EVENT_TONE[decision]);
     } catch (error) {
@@ -381,7 +393,7 @@
       state.busy = false;
       render();
     }
-    if (retry) await submitReview(decision, keys, { advance, label });
+    if (retry) await submitReview(decision, keys, { advance, label, targetBuildId: target, requestBody: body });
   }
 
   function reviewCurrent(decision) {
@@ -446,7 +458,7 @@
         el('option', { value: b.id, selected: b.id === buildId(), title: `${b.id} · ${absTime(b.created_at)}` }, buildLabel(b)),
       ),
     );
-    select.disabled = !state.live || state.builds.length < 2;
+    select.disabled = !state.live || state.busy || state.builds.length < 2;
 
     const status = $('#build-status');
     status.className = `pill tone-${STATUS_TONE[state.build?.status] || 'slate'}`;
@@ -516,7 +528,7 @@
       const row = currentRow();
       const commands = [];
       if (row?.needs_review) commands.push(`storydiff review accept --build ${id} --key ${shellQuote(row.key)}`);
-      commands.push(`storydiff review accept --build ${id} --all`);
+      if (b.complete) commands.push(`storydiff review accept --build ${id} --all`);
       notes.push(
         el('span', {}, el('strong', {}, state.live ? 'Read-only server. ' : 'Static report. '), 'Approve from a checkout with the CLI:'),
         el('span', { class: 'cmds' }, commands.map(cmdChip)),
@@ -1024,10 +1036,11 @@
   function paintSwipe(viewer, row) {
     const size = canvasSize(row);
     const scale = viewerScale(viewer, size.width);
+    const baseLayer = el('div', { class: 'layer', style: { clipPath: `inset(0 ${100 - state.swipe}% 0 0)` } }, image(row.urls.baseline, row.baseline, scale, 'Baseline'));
     const headLayer = el('div', { class: 'layer', style: { clipPath: `inset(0 0 0 ${state.swipe}%)` } }, image(row.urls.head, row.head, scale, 'Head'));
     const divider = el('div', { class: 'swipe-divider', style: { left: `${state.swipe}%` } });
     const node = frame(size, scale, 'swipe-frame', [
-      image(row.urls.baseline, row.baseline, scale, 'Baseline'),
+      baseLayer,
       headLayer,
       divider,
       label('Baseline', 'left'),
@@ -1052,7 +1065,7 @@
     };
     node.addEventListener('pointerup', stop);
     node.addEventListener('pointercancel', stop);
-    node.swipe = { headLayer, divider };
+    node.swipe = { baseLayer, headLayer, divider };
     viewer.append(node);
   }
 
@@ -1060,6 +1073,7 @@
     state.swipe = clamp(value, 0, 100);
     const node = $('#viewer .swipe-frame');
     if (node?.swipe) {
+      node.swipe.baseLayer.style.clipPath = `inset(0 ${100 - state.swipe}% 0 0)`;
       node.swipe.headLayer.style.clipPath = `inset(0 0 0 ${state.swipe}%)`;
       node.swipe.divider.style.left = `${state.swipe}%`;
     }
@@ -1080,24 +1094,33 @@
   function paintOnion(viewer, row) {
     const size = canvasSize(row);
     const scale = viewerScale(viewer, size.width);
-    const head = image(row.urls.head, row.head, scale, 'Head', { class: 'onion-head', id: 'onion-head', style: { opacity: String(state.onion / 100) } });
-    viewer.append(frame(size, scale, '', [image(row.urls.baseline, row.baseline, scale, 'Baseline'), head, regionBoxes(row, scale)]));
+    const alpha = state.onion / 100;
+    const base = el('div', { class: 'layer onion-layer', id: 'onion-base', style: { opacity: String(1 - alpha) } }, image(row.urls.baseline, row.baseline, scale, 'Baseline'));
+    const head = el('div', { class: 'layer onion-layer', id: 'onion-head', style: { opacity: String(alpha) } }, image(row.urls.head, row.head, scale, 'Head'));
+    viewer.append(frame(size, scale, '', [base, head, regionBoxes(row, scale)]));
     if (state.blink) startBlink();
   }
 
   function setOnion(value) {
     state.onion = clamp(value, 0, 100);
+    const base = $('#onion-base');
     const head = $('#onion-head');
-    if (head && !state.blink) head.style.opacity = String(state.onion / 100);
+    if (base && head && !state.blink) {
+      const alpha = state.onion / 100;
+      base.style.opacity = String(1 - alpha);
+      head.style.opacity = String(alpha);
+    }
   }
 
   function startBlink() {
     stopBlink();
     let showHead = true;
     const tick = () => {
+      const base = $('#onion-base');
       const head = $('#onion-head');
       const status = $('#blink-state');
-      if (!head) return stopBlink();
+      if (!base || !head) return stopBlink();
+      base.style.opacity = showHead ? '0' : '1';
       head.style.opacity = showHead ? '1' : '0';
       if (status) status.textContent = showHead ? '▶ showing head' : '▶ showing baseline';
       showHead = !showHead;
@@ -1331,13 +1354,16 @@
   async function refresh() {
     if (!state.live || state.busy || !state.build || Date.now() - lastRefresh < 5000) return;
     lastRefresh = Date.now();
+    const requested = buildId();
+    const seq = ++buildLoadSeq;
     try {
       const [list, detail] = await Promise.all([
         api('/api/builds'),
-        api(`/api/builds/${encodeURIComponent(buildId())}`),
+        api(`/api/builds/${encodeURIComponent(requested)}`),
       ]);
       state.builds = list.builds;
-      setBuild(detail, state.key);
+      if (seq === buildLoadSeq && buildId() === requested) setBuild(detail, state.key);
+      else renderTopbar();
     } catch (error) {
       toast(`Refresh failed: ${error.message}`, 'rose');
     }
@@ -1353,6 +1379,10 @@
     const target = e.target;
     if (target instanceof Element && target.closest('input, textarea, select, [contenteditable="true"]')) {
       if (e.key === 'Escape') target.blur();
+      return;
+    }
+    if (e.repeat && (e.key === 'a' || e.key === 'r' || e.key === 'u')) {
+      e.preventDefault();
       return;
     }
     const view = VIEWS.find((v) => v.key === e.key);

@@ -475,10 +475,13 @@ async fn fsck_cmd(args: StoreArgs) -> Outcome {
 
 async fn serve_cmd(args: ServeArgs) -> Outcome {
     let store = open_store(&args.store, false).await?;
-    let api_token = args
-        .api_token
-        .or_else(|| std::env::var("STORYDIFF_API_TOKEN").ok())
-        .filter(|t| !t.is_empty());
+    let api_token = match args.api_token {
+        Some(t) if t.is_empty() => return Err(Failure::usage("--api-token must not be empty")),
+        Some(t) => Some(t),
+        None => std::env::var("STORYDIFF_API_TOKEN")
+            .ok()
+            .filter(|t| !t.is_empty()),
+    };
     let exposed = !args.host.is_loopback();
     if exposed && !args.read_only && api_token.is_none() {
         eprintln!(

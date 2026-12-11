@@ -7,7 +7,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use futures_util::{StreamExt, TryStreamExt, stream};
+use futures_util::{StreamExt, stream};
 use serde::Deserialize;
 use serde_json::json;
 use storydiff_core::{BlobId, BuildId, Decision, Reviewer, ReviewerKind, SnapshotKey};
@@ -112,16 +112,33 @@ async fn health(State(state): State<AppState>) -> Response {
 
 async fn list_builds(State(state): State<AppState>) -> Result<Response, ApiError> {
     let ids = state.store.list_builds().await?;
-    let builds: Vec<BuildListItem> = stream::iter(ids.into_iter().rev())
+    let mut builds = Vec::new();
+    let mut skipped = 0usize;
+    let results: Vec<(
+        BuildId,
+        Result<Option<storydiff_store::LoadedBuild>, storydiff_store::StoreError>,
+    )> = stream::iter(ids.into_iter().rev())
         .map(|id| {
             let store = Arc::clone(&state.store);
-            async move { store.load_build(&id).await }
+            async move { (id, store.load_build(&id).await) }
         })
         .buffered(8)
-        .try_filter_map(|build| async move { Ok(build.as_ref().map(BuildListItem::from)) })
-        .try_collect()
-        .await?;
-    Ok(no_store(StatusCode::OK, json!({ "builds": builds })))
+        .collect()
+        .await;
+    for (id, result) in results {
+        match result {
+            Ok(Some(build)) => builds.push(BuildListItem::from(&build)),
+            Ok(None) => {}
+            Err(err) => {
+                skipped += 1;
+                tracing::warn!(build = %id, %err, "skipping unreadable build in list");
+            }
+        }
+    }
+    Ok(no_store(
+        StatusCode::OK,
+        json!({ "builds": builds, "unreadable": skipped }),
+    ))
 }
 
 async fn get_build(
@@ -188,9 +205,10 @@ fn authorize_mutation(state: &AppState, headers: &HeaderMap) -> Result<(), ApiEr
     if let Some(token) = &state.config.api_token {
         let presented = headers
             .get(header::AUTHORIZATION)
-            .and_then(|h| h.as_bytes().strip_prefix(b"Bearer "))
-            .unwrap_or_default();
-        if !constant_time_eq(presented, token.as_bytes()) {
+            .and_then(|h| h.as_bytes().strip_prefix(b"Bearer "));
+        let authorized = !token.is_empty()
+            && presented.is_some_and(|p| !p.is_empty() && constant_time_eq(p, token.as_bytes()));
+        if !authorized {
             return Err(ApiError::new(
                 StatusCode::UNAUTHORIZED,
                 "a valid `Authorization: Bearer <token>` header is required",

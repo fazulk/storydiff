@@ -26,7 +26,26 @@ fn io_error(path: PathBuf) -> impl FnOnce(std::io::Error) -> ServerError {
     |source| ServerError::Io { path, source }
 }
 
+fn refuse_symlink(path: &Path) -> Result<(), ServerError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(ServerError::Io {
+            path: path.to_owned(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing to write through a symlink in the report output directory",
+            ),
+        }),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(ServerError::Io {
+            path: path.to_owned(),
+            source,
+        }),
+    }
+}
+
 async fn write(path: PathBuf, contents: impl AsRef<[u8]>) -> Result<(), ServerError> {
+    refuse_symlink(&path)?;
     tokio::fs::write(&path, contents)
         .await
         .map_err(io_error(path))
@@ -34,7 +53,8 @@ async fn write(path: PathBuf, contents: impl AsRef<[u8]>) -> Result<(), ServerEr
 
 /// Writes a self-contained, read-only review page for one build into `out_dir`: the UI, the
 /// build's data as `data.json` and as the `data.js` script that `index.html` loads (so the page
-/// also works from `file://`), and every image the build shows. Existing files are overwritten.
+/// also works from `file://`), and every image the build shows. Existing report blobs from earlier
+/// exports are pruned, and symlinks inside `out_dir` are refused.
 pub async fn export_static_report(
     store: &Store,
     build_id: &BuildId,
@@ -52,10 +72,34 @@ pub async fn export_static_report(
     let status = build.status;
     let detail = BuildDetail::new(build, report_blob_path);
 
-    let blob_dir = out_dir.join("assets/blobs");
+    let assets_dir = out_dir.join("assets");
+    let blob_dir = assets_dir.join("blobs");
+    for dir in [out_dir, &assets_dir, &blob_dir] {
+        refuse_symlink(dir)?;
+    }
     tokio::fs::create_dir_all(&blob_dir)
         .await
-        .map_err(io_error(blob_dir))?;
+        .map_err(io_error(blob_dir.clone()))?;
+    for dir in [out_dir, &assets_dir, &blob_dir] {
+        refuse_symlink(dir)?;
+    }
+    let wanted: BTreeSet<String> = blobs.iter().map(|id| format!("{id}.png")).collect();
+    let mut existing = tokio::fs::read_dir(&blob_dir)
+        .await
+        .map_err(io_error(blob_dir.clone()))?;
+    while let Some(entry) = existing
+        .next_entry()
+        .await
+        .map_err(io_error(blob_dir.clone()))?
+    {
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(|s| wanted.contains(s)) {
+            let stale = entry.path();
+            tokio::fs::remove_file(&stale)
+                .await
+                .map_err(io_error(stale))?;
+        }
+    }
     stream::iter(&blobs)
         .map(|id| async move {
             let png = store
