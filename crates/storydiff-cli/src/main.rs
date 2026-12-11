@@ -14,12 +14,15 @@ use storydiff_engine::{
 };
 use storydiff_image::{ImageError, compare_pair_png};
 use storydiff_server::{ServerConfig, ServerError, export_static_report};
-use storydiff_store::{LocalGit, Store};
+use storydiff_store::{
+    FsObjectStore, LocalGit, ObjectStore, S3Config, S3ObjectStore, Store, StoreLocation,
+};
 use tracing_subscriber::EnvFilter;
 
 use crate::args::{
     BrowserCommand, BuildCommand, BuildCreateArgs, BuildRef, Cli, Command, DiffArgs, FinalizeArgs,
-    ReportArgs, ReviewArgs, ReviewDecision, RunArgs, ServeArgs, ShowArgs, StoreArgs, StoriesArgs,
+    ReportArgs, ReviewArgs, ReviewDecision, RunArgs, ServeArgs, ShowArgs, StoreArgs, StoreTarget,
+    StoriesArgs,
 };
 
 struct Failure {
@@ -118,14 +121,23 @@ async fn dispatch(command: Command) -> Outcome {
     }
 }
 
-async fn open_store(path: &Path, create: bool) -> Result<Store, Failure> {
-    if !create && !path.join("store.json").is_file() {
-        return Err(Failure::usage(format!(
-            "no storydiff store at {}",
-            path.display()
-        )));
+/// Opens the store at `target`. Without `create`, a location lacking `store.json` is a usage
+/// error and nothing is written there.
+async fn open_store(target: &StoreTarget, create: bool) -> Result<Store, Failure> {
+    let backend: Arc<dyn ObjectStore> = match &target.store {
+        StoreLocation::Fs(path) => Arc::new(FsObjectStore::new(path)),
+        StoreLocation::S3(uri) => Arc::new(S3ObjectStore::new(S3Config::from_env(
+            uri.clone(),
+            target.s3_endpoint.clone(),
+            target.s3_region.clone(),
+        )?)?),
+    };
+    if create {
+        return Ok(Store::open(backend).await?);
     }
-    Ok(Store::open_fs(path).await?)
+    Store::open_existing(backend)
+        .await?
+        .ok_or_else(|| Failure::usage(format!("no storydiff store at {}", target.store)))
 }
 
 fn env_user() -> Option<String> {
@@ -144,7 +156,7 @@ fn print_json(value: &Value) {
 }
 
 async fn run_cmd(args: RunArgs) -> Outcome {
-    let store = open_store(&args.build_args.store.store, true).await?;
+    let store = open_store(&args.build_args.store.target, true).await?;
     let git = local_git();
     let outcome = run(
         &args.config(),
@@ -308,7 +320,7 @@ async fn resolve_build(store: &Store, build: BuildRef) -> Result<storydiff_core:
 }
 
 async fn review_cmd(args: ReviewArgs) -> Outcome {
-    let store = open_store(&args.store.store, false).await?;
+    let store = open_store(&args.store.target, false).await?;
     let build = resolve_build(&store, args.build).await?;
     let decision = match args.decision {
         ReviewDecision::Accept => Decision::Accept,
@@ -341,7 +353,7 @@ async fn review_cmd(args: ReviewArgs) -> Outcome {
 }
 
 async fn show_cmd(args: ShowArgs) -> Outcome {
-    let store = open_store(&args.store.store, false).await?;
+    let store = open_store(&args.store.target, false).await?;
     let id = resolve_build(&store, args.build).await?;
     let build = show_build(&store, &id).await?;
     let rows: Vec<&SnapshotResult> = build
@@ -383,7 +395,7 @@ async fn show_cmd(args: ShowArgs) -> Outcome {
 }
 
 async fn build_create_cmd(args: BuildCreateArgs) -> Outcome {
-    let store = open_store(&args.build_args.store.store, true).await?;
+    let store = open_store(&args.build_args.store.target, true).await?;
     let git = local_git();
     let header = create_sharded_build(
         &args.build_args.config(),
@@ -405,7 +417,7 @@ async fn build_create_cmd(args: BuildCreateArgs) -> Outcome {
 }
 
 async fn finalize_cmd(args: FinalizeArgs) -> Outcome {
-    let store = open_store(&args.store.store, false).await?;
+    let store = open_store(&args.store.target, false).await?;
     let build = show_build(&store, &args.build).await?;
     let env_mismatch = baseline_env_mismatch(&store, &build.header).await?;
     let elapsed = chrono::Utc::now() - build.header.created_at;
@@ -444,7 +456,7 @@ fn browser_cmd(chrome: Option<std::path::PathBuf>, json: bool) -> Outcome {
 }
 
 async fn fsck_cmd(args: StoreArgs) -> Outcome {
-    let store = open_store(&args.store, false).await?;
+    let store = open_store(&args.target, false).await?;
     let report = store.fsck().await?;
     if args.json {
         print_json(&json!({
@@ -474,7 +486,7 @@ async fn fsck_cmd(args: StoreArgs) -> Outcome {
 }
 
 async fn serve_cmd(args: ServeArgs) -> Outcome {
-    let store = open_store(&args.store, false).await?;
+    let store = open_store(&args.target, false).await?;
     let api_token = match args.api_token {
         Some(t) if t.is_empty() => return Err(Failure::usage("--api-token must not be empty")),
         Some(t) => Some(t),
@@ -545,7 +557,7 @@ async fn shutdown_signal() {
 }
 
 async fn report_cmd(args: ReportArgs) -> Outcome {
-    let store = open_store(&args.store.store, false).await?;
+    let store = open_store(&args.store.target, false).await?;
     let build = resolve_build(&store, args.build).await?;
     let report = export_static_report(&store, &build, &args.out).await?;
     let index = report.out_dir.join("index.html");

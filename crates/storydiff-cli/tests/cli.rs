@@ -374,3 +374,123 @@ fn serve_refuses_a_missing_store() {
     let out = storydiff(dir.path(), &["serve", "--store", "missing", "--port", "0"]);
     assert_eq!(out.status.code(), Some(3));
 }
+
+const S3_ENV: [&str; 9] = [
+    "STORYDIFF_STORE",
+    "STORYDIFF_S3_ENDPOINT",
+    "STORYDIFF_S3_REGION",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_ENDPOINT_URL",
+    "AWS_ENDPOINT_URL_S3",
+    "AWS_REGION",
+];
+
+fn storydiff_with_env(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_storydiff"));
+    command.current_dir(dir).args(args);
+    for name in S3_ENV {
+        command.env_remove(name);
+    }
+    command.envs(env.iter().copied()).output().unwrap()
+}
+
+const CREDENTIALS: [(&str, &str); 2] = [
+    ("AWS_ACCESS_KEY_ID", "AKIDTEST"),
+    ("AWS_SECRET_ACCESS_KEY", "SECRET"),
+];
+
+/// A one-shot-per-connection HTTP server that answers every request 404 and records its
+/// request lines.
+fn s3_answering_404() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{BufRead, BufReader, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = std::sync::Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            log.lock().unwrap().push(line.trim_end().to_owned());
+            while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                line.clear();
+            }
+            let _ = stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+    (endpoint, seen)
+}
+
+#[test]
+fn s3_store_errors_map_to_exit_codes() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = storydiff_with_env(dir.path(), &["fsck", "--store", "s3://bucket/ci"], &[]);
+    assert_eq!(out.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("AWS_ACCESS_KEY_ID"), "{stderr}");
+
+    for bad in ["gs://bucket", "s3://Bad_Bucket", "s3://bucket/../x"] {
+        let out = storydiff_with_env(dir.path(), &["show", "--store", bad], &CREDENTIALS);
+        assert_eq!(out.status.code(), Some(3), "{bad}");
+    }
+
+    let out = storydiff_with_env(
+        dir.path(),
+        &["show", "--s3-endpoint", "http://127.0.0.1:1"],
+        &[
+            ("STORYDIFF_STORE", "s3://bucket"),
+            CREDENTIALS[0],
+            CREDENTIALS[1],
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(4),
+        "an unreachable endpoint is infrastructure"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("remote store request"), "{stderr}");
+    assert!(!stderr.contains("SECRET"), "{stderr}");
+
+    let out = storydiff_with_env(dir.path(), &["show"], &[("STORYDIFF_STORE", "elsewhere")]);
+    assert_eq!(out.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("no storydiff store at elsewhere"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn read_only_commands_never_initialize_an_empty_bucket() {
+    let dir = tempfile::tempdir().unwrap();
+    let (endpoint, seen) = s3_answering_404();
+    let env = [
+        CREDENTIALS[0],
+        CREDENTIALS[1],
+        ("STORYDIFF_S3_ENDPOINT", endpoint.as_str()),
+    ];
+    for command in ["show", "fsck", "report", "serve"] {
+        let out = storydiff_with_env(dir.path(), &[command, "--store", "s3://bucket/ci"], &env);
+        assert_eq!(out.status.code(), Some(3), "{command}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("no storydiff store at s3://bucket/ci"),
+            "{command}: {stderr}"
+        );
+    }
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 4);
+    assert!(
+        seen.iter()
+            .all(|line| line == "GET /bucket/ci/store.json HTTP/1.1"),
+        "{seen:?}"
+    );
+}

@@ -7,7 +7,7 @@ use storydiff_core::{
     AcceptPolicy, BuildId, DiffOptions, FilterConfig, GitInfo, NavPolicy, SnapshotKey, Viewport,
 };
 use storydiff_engine::{RunConfig, ShardSpec};
-use storydiff_store::BaselineSelector;
+use storydiff_store::{BaselineSelector, StoreLocation};
 use url::Url;
 
 #[derive(Debug, Parser)]
@@ -54,11 +54,30 @@ pub enum Command {
     Report(ReportArgs),
 }
 
+/// Where the store lives. `s3://` stores sign requests with `AWS_ACCESS_KEY_ID`,
+/// `AWS_SECRET_ACCESS_KEY`, and optionally `AWS_SESSION_TOKEN`.
+#[derive(Debug, Args)]
+pub struct StoreTarget {
+    /// Store directory, or `s3://bucket[/prefix]`.
+    #[arg(
+        long,
+        env = "STORYDIFF_STORE",
+        default_value = ".storydiff",
+        value_parser = parse_store
+    )]
+    pub store: StoreLocation,
+    /// S3-compatible endpoint such as MinIO or R2, addressed path-style [default: AWS].
+    #[arg(long = "s3-endpoint", env = "STORYDIFF_S3_ENDPOINT")]
+    pub s3_endpoint: Option<Url>,
+    /// S3 region [default: $AWS_REGION, $AWS_DEFAULT_REGION, or us-east-1].
+    #[arg(long = "s3-region", env = "STORYDIFF_S3_REGION")]
+    pub s3_region: Option<String>,
+}
+
 #[derive(Debug, Args)]
 pub struct StoreArgs {
-    /// Store directory.
-    #[arg(long, default_value = ".storydiff")]
-    pub store: PathBuf,
+    #[command(flatten)]
+    pub target: StoreTarget,
     /// Print JSON to stdout.
     #[arg(long)]
     pub json: bool,
@@ -381,9 +400,8 @@ pub struct BenchArgs {
 
 #[derive(Debug, Args)]
 pub struct ServeArgs {
-    /// Store directory.
-    #[arg(long, default_value = ".storydiff")]
-    pub store: PathBuf,
+    #[command(flatten)]
+    pub target: StoreTarget,
     /// Address to listen on; anything but loopback exposes the store to the network.
     #[arg(long, default_value = "127.0.0.1")]
     pub host: IpAddr,
@@ -430,6 +448,10 @@ fn parse_source(s: &str) -> Result<StorybookSource, String> {
     } else {
         Ok(StorybookSource::StaticDir(PathBuf::from(s)))
     }
+}
+
+fn parse_store(s: &str) -> Result<StoreLocation, String> {
+    StoreLocation::parse(s).map_err(|e| e.to_string())
 }
 
 fn parse_baseline(s: &str) -> Result<BaselineSelector, String> {
