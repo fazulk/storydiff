@@ -190,6 +190,20 @@ fn env_disables_sandbox(value: Option<&str>) -> bool {
     value.is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
+/// Prepares isolated HOME and XDG directories inside the temporary profile so
+/// Linux Chromium's crashpad handler works under arbitrary container UIDs (`--user uid:gid`).
+fn prepare_linux_env(profile: &Path) -> std::io::Result<[(&'static str, PathBuf); 3]> {
+    let xdg_config = profile.join("xdg-config");
+    let xdg_cache = profile.join("xdg-cache");
+    std::fs::create_dir_all(&xdg_config)?;
+    std::fs::create_dir_all(&xdg_cache)?;
+    Ok([
+        ("HOME", profile.to_path_buf()),
+        ("XDG_CONFIG_HOME", xdg_config),
+        ("XDG_CACHE_HOME", xdg_cache),
+    ])
+}
+
 fn launch_args(
     binary: &BrowserBinary,
     profile: &Path,
@@ -269,22 +283,25 @@ impl Browser {
         let profile = tempfile::Builder::new()
             .prefix("storydiff-chrome-")
             .tempdir()?;
-        let mut child = ChildGuard(
-            Command::new(&binary.path)
-                .args(launch_args(
-                    &binary,
-                    profile.path(),
-                    &options.extra_args,
-                    sandbox_disabled(),
-                ))
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|e| {
-                    CaptureInfraError::Launch(format!("{}: {e}", binary.path.display()))
-                })?,
-        );
+        let mut cmd = Command::new(&binary.path);
+        cmd.args(launch_args(
+            &binary,
+            profile.path(),
+            &options.extra_args,
+            sandbox_disabled(),
+        ))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+        if cfg!(target_os = "linux") {
+            for (key, value) in prepare_linux_env(profile.path())? {
+                cmd.env(key, value);
+            }
+        }
+        let mut child =
+            ChildGuard(cmd.spawn().map_err(|e| {
+                CaptureInfraError::Launch(format!("{}: {e}", binary.path.display()))
+            })?);
         let (cdp, user_agent) = connect(&mut child.0).await?;
         Ok(Self {
             _child: child,
@@ -469,5 +486,16 @@ mod tests {
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, ["chromium-1243", "chromium-1228", "chromium-999"]);
+    }
+
+    #[test]
+    fn linux_env_creates_isolated_xdg_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let vars = prepare_linux_env(dir.path()).unwrap();
+        assert_eq!(vars[0], ("HOME", dir.path().to_path_buf()));
+        assert_eq!(vars[1], ("XDG_CONFIG_HOME", dir.path().join("xdg-config")));
+        assert_eq!(vars[2], ("XDG_CACHE_HOME", dir.path().join("xdg-cache")));
+        assert!(vars[1].1.is_dir());
+        assert!(vars[2].1.is_dir());
     }
 }

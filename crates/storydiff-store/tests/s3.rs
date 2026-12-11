@@ -164,6 +164,17 @@ fn signature_problem(method: &Method, headers: &HeaderMap, body: &[u8]) -> Optio
     (!hex).then(|| format!("bad signature {signature:?}"))
 }
 
+fn take_failure(counter: &AtomicUsize) -> bool {
+    let mut current = counter.load(Ordering::SeqCst);
+    while current > 0 {
+        match counter.compare_exchange(current, current - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(next) => current = next,
+        }
+    }
+    false
+}
+
 async fn handle(
     State(mock): State<Arc<MockS3>>,
     method: Method,
@@ -181,11 +192,7 @@ async fn handle(
             .push(format!("{method} {uri}: {problem}"));
         return s3_error(StatusCode::FORBIDDEN, "SignatureDoesNotMatch");
     }
-    let failing = mock
-        .fail_next
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-        .is_ok();
-    if failing {
+    if take_failure(&mock.fail_next) {
         return s3_error(StatusCode::SERVICE_UNAVAILABLE, "SlowDown");
     }
     let Some(rest) = uri.path().strip_prefix(&format!("/{BUCKET}")) else {
