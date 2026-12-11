@@ -12,7 +12,7 @@ use storydiff_core::{
     AcceptPolicy, BlobId, BuildHeader, BuildId, BuildStatus, BuildSummary, ConfigError, Decision,
     EnvFingerprint, EventId, ExitCode, FilterConfig, GitInfo, ReviewEvent, ReviewScope,
     ReviewTarget, Reviewer, RunDefaults, SCHEMA_VERSION, SnapshotKey, SnapshotResult, StoryIndex,
-    StorybookInfo, exit_code,
+    StorybookInfo, exit_code, story_list_hash,
 };
 use storydiff_image::ImageError;
 use storydiff_store::{BaselineSelector, BaselineView, GitHistory, LoadedBuild, Store, StoreError};
@@ -208,6 +208,14 @@ pub async fn append_review(
 ) -> Result<ReviewOutcome, EngineError> {
     let build = show_build(store, build_id).await?;
     let scope = match keys {
+        // Shards written later would fall under an `All` that nobody saw them for.
+        None if build.summary.is_none() => {
+            return Err(EngineError::Usage(
+                "cannot review --all on an incomplete build; finalize it first or pass explicit \
+                 --key targets"
+                    .into(),
+            ));
+        }
         None => ReviewScope::All,
         Some([]) => return Err(EngineError::Usage("no snapshot keys to review".into())),
         Some(keys) => ReviewScope::Targets(
@@ -294,11 +302,11 @@ async fn start_build(
             source: source.to_owned(),
             index_version: stories.version,
             story_count: u32::try_from(stories.entries.len()).unwrap_or(u32::MAX),
-            story_list_hash: None,
+            story_list_hash: Some(story_list_hash(&stories.entries)),
         },
         env,
         baseline: baseline.as_ref().map(|b| b.build),
-        baseline_reviews: None,
+        baseline_reviews: baseline.as_ref().map(|b| b.review_ids.clone()),
         shard_count,
         diff: config.defaults.diff,
         accept_policy: config.accept_policy,

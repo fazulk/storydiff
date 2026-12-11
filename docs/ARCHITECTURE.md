@@ -73,13 +73,16 @@ Hot navigation is fast, but Storybook globals (`theme`, `locale`) and global sty
 1. Each worker tab runs in its own isolated CDP `BrowserContext` and boots `/iframe.html` once.
 2. For each snapshot with an existing baseline, the worker captures via hot navigation:
    - Reset storage, scroll position, active focus, and args (`resetStoryArgs`).
-   - Always send the complete globals map via `updateGlobals` when globals differ.
-   - Emit `setCurrentStory` for a new story, or `forceRemount` when re-selecting the already active story (avoids the `storyUnchanged` hang observed on Storybook 11).
+   - Always send the complete globals map via `updateGlobals` over the channel when globals differ. Globals never ride in the URL, because Storybook drops URL global values outside `[a-zA-Z0-9 _-]` (so `fr-FR.UTF-8` would silently vanish).
+   - Emit `setCurrentStory` for a new story, or `forceRemount` when re-selecting the already active story (avoids the `storyUnchanged` hang observed on Storybook 11). `updateGlobals` and `resetStoryArgs` only rerender and skip `play()`, so the final render is always one of these two, and `play()` runs against the final globals.
    - If the hot capture matches the baseline by file hash or pixel hash, emit `Unchanged` immediately and store nothing.
-3. Whenever a hot capture differs from the baseline, or when no baseline exists (`New`), or when `parameters.storydiff.isolate == true`, or when `--nav cold` is set, the worker captures cold in a fresh browser context.
+   - A `storyIndexInvalidated` event (HMR or a rebuilt Storybook under the server) aborts the whole run instead of failing one story.
+3. Whenever a hot capture is anything but an exact match, including a difference within `--threshold` or inside ignore regions, or when no baseline exists (`New`), or when `parameters.storydiff.isolate == true`, or when `--nav cold` is set, the worker captures cold in a fresh browser context. The verdict comes from the cold capture; the hot comparison is reused only when the cold pixels and ignore regions are identical to the hot ones.
    - If the cold capture disagrees with the hot capture, flag `hot_mismatch = true` to surface leaky stories.
    - Repeat cold capture up to 3 attempts until two consecutive pixel hashes match (if they never converge, record the final capture with `unstable = true`).
 4. Recycle hot worker tabs every `recycle_every` stories (default 50) and immediately after any render error or crash.
+
+The residual assumption in `hybrid`: a hot capture that exactly matches its baseline is trusted, even though state leaked from an earlier story could in principle reproduce the baseline by coincidence while a cold render would not. `--nav cold` removes that assumption by capturing every snapshot in its own browser context, at the cost of a cold boot per snapshot.
 
 ### Deterministic settling pipeline
 
@@ -108,7 +111,7 @@ Six crates with strictly downward dependencies:
 storydiff-cli ──► storydiff-engine ──► { storydiff-capture, storydiff-store, storydiff-image } ──► storydiff-core
 ```
 
-- `crates/storydiff-core`. Branded IDs (`Digest`, `BlobId`, `PixelHash`, `StoryId`, `ModeName`, `BuildId`, `EventId`, `SnapshotKey`), config structs, data-carrying `Verdict` enum, `BuildHeader`, `ShardResult`, `BuildSummary`, pinned `ReviewEvent`, pure `effective_image` and `build_status` fold functions. Zero I/O, zero async.
+- `crates/storydiff-core`. Branded IDs (`Digest`, `BlobId`, `PixelHash`, `StoryId`, `ModeName`, `BuildId`, `EventId`, `SnapshotKey`), config structs, data-carrying `Verdict` enum, `BuildHeader`, `ShardResult`, `BuildSummary`, pinned `ReviewEvent`, pure `effective_baseline` and `build_status` fold functions. Zero I/O, zero async.
 - `crates/storydiff-image`. Fast PNG decode and encode, `blob_id`, `pixel_hash`, tiered YIQ diff with lazy Vysniauskas 3x3 anti-aliasing detection, 32x32 connected-component `regions`, 2-bit indexed `mask.png`, and `overlay.png`. Pure CPU, wasm32-compatible.
 - `crates/storydiff-store`. Create-only `ObjectStore` trait, atomic local `FsObjectStore`, content-addressed blobs, deterministic diff cache, sharded build read/write, append-only review events, derived baselines, git ancestry helper, and `fsck` integrity checker.
 - `crates/storydiff-capture`. Embedded static HTTP server, Storybook index discovery, Chrome/headless-shell discovery and launch, typed raw CDP client over `tokio-tungstenite`, embedded `agent.js`, and isolated worker tab pool.
@@ -149,14 +152,20 @@ Every write uses create-only `ObjectStore::put_new` (temp file plus atomic hard-
   index/prs/<pr_number>/<build_id>                Empty marker (ready for Phase 3)
 ```
 
-Baselines are derived from one selected baseline build's rows and its review events via `effective_image`: accepted `Changed` and `New` rows advance the baseline to `row.head`, while unaccepted rows carry `row.baseline` forward untouched. Phase 2's web server reads this store directly, appends review events, and may maintain a rebuildable SQLite search cache. Phase 3's GitHub Action runs sharded builds against an S3 backend and updates check runs from `build_status`.
+Baselines are derived from one selected baseline build's rows and its review events via `effective_baseline`: accepted `Changed` and `New` rows advance the baseline to `row.head` with the head's `ignore_rects`, while unaccepted rows carry `row.baseline` forward untouched with `row.baseline_ignore_rects`, the ignore regions captured alongside that baseline image. Ignore regions always travel with the image they were measured on, so a filtered or skipped row does not lose its masks.
+
+The build header pins what every shard must agree on:
+
+- `storybook.story_list_hash` is a blake3 hash of the selected story ids in order. A shard whose Storybook lists different stories is refused with exit code 3 before it captures anything, so one build never mixes two Storybook builds.
+- `baseline_reviews` lists the review events that were folded into the baseline when the build was created. Shards resolve the baseline with exactly those events, so a review appended while shards are running cannot change the baseline halfway through a build.
+- `finalize` refuses a build in which two shards captured the same snapshot key. Phase 2's web server reads this store directly, appends review events, and may maintain a rebuildable SQLite search cache. Phase 3's GitHub Action runs sharded builds against an S3 backend and updates check runs from `build_status`.
 
 ## 6. Phase 1 runnable commands and exit codes
 
 - `storydiff run` — discover, capture, compare, persist, and print summary (supports `--storybook`, `--store`, `--baseline`, `--branch`, `--commit`, `--pr`, `--accept`, `--only`, `--skip`, `--viewport`, `--concurrency`, `--nav`, `--threshold`, `--build`, `--shard`, `--json`).
 - `storydiff diff <base.png> <head.png>` — standalone fast pixel comparison writing optional `--overlay`, `--mask`, and `--json`.
 - `storydiff stories --storybook <dir|url>` — discover and list Storybook stories from `index.json` or `stories.json`.
-- `storydiff review <accept|reject|reset> --build <id>` — append a pinned `ReviewEvent`.
+- `storydiff review <accept|reject|reset> --build <id>` — append a pinned `ReviewEvent`. `--all` is refused on an incomplete sharded build, because it would cover shards nobody has seen yet; pass explicit `--key` targets or finalize first.
 - `storydiff show <build_id>` — print full build summary, derived status, and snapshot rows.
 - `storydiff build create` and `storydiff finalize` — sharded build lifecycle.
 - `storydiff browser path` — locate installed headless Chromium or Chrome and print version metadata.

@@ -92,7 +92,17 @@ fn bench_reports_every_case() {
         .map(|r| r["name"].as_str().unwrap())
         .collect();
     assert_eq!(names.len(), 8, "{names:?}");
+    assert!(names.contains(&"diff_100pct_aa_detect"), "{names:?}");
+    assert!(names.contains(&"diff_100pct_include_aa"), "{names:?}");
     assert!(report["batch"]["images_per_sec"].as_f64().unwrap() > 0.0);
+}
+
+#[test]
+fn bench_refuses_zero_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = storydiff(dir.path(), &["bench", "--runs", "0"]);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--runs must be at least 1"));
 }
 
 #[test]

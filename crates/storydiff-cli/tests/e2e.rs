@@ -39,6 +39,7 @@ struct GitlessWorkdir {
 struct Ran {
     code: i32,
     json: Value,
+    stderr: String,
 }
 
 impl GitlessWorkdir {
@@ -72,6 +73,7 @@ impl GitlessWorkdir {
         Ran {
             code: out.status.code().expect("storydiff was killed by a signal"),
             json,
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         }
     }
 
@@ -127,13 +129,17 @@ fn key(story: &str, mode: &str) -> String {
     format!("{story}@{mode}@chromium")
 }
 
-const CAPTURED: [(&str, &str); 8] = [
+const CAPTURED: [(&str, &str); 12] = [
     ("button--primary", "default"),
     ("button--secondary", "default"),
     ("chromatic-params--delayed", "default"),
     ("chromatic-params--responsive", "1200px"),
     ("chromatic-params--responsive", "375px"),
     ("dynamic--ignore-mask", "default"),
+    ("globals--locale", "en"),
+    ("globals--locale", "fr"),
+    ("globals--locale-expected", "en"),
+    ("globals--locale-expected", "fr"),
     ("interactive--play-toggle", "default"),
     ("motion--spinner", "default"),
 ];
@@ -172,6 +178,19 @@ fn framework_parity(framework: &str) {
     let wide = row(&first.json, &key("chromatic-params--responsive", "1200px"));
     assert_eq!(narrow["head"]["width"], 375);
     assert_eq!(wide["head"]["width"], 1200);
+    let pixels =
+        |story: &str, mode: &str| row(&first.json, &key(story, mode))["head"]["pixels"].clone();
+    for mode in ["en", "fr"] {
+        assert_eq!(
+            pixels("globals--locale", mode),
+            pixels("globals--locale-expected", mode),
+            "{framework} play() must run after the {mode} globals apply"
+        );
+    }
+    assert_ne!(
+        pixels("globals--locale", "en"),
+        pixels("globals--locale", "fr")
+    );
     full.assert_fsck_clean();
 
     let sd = GitlessWorkdir::new();
@@ -446,10 +465,73 @@ fn sharded_build_matches_unsharded_run() {
         rows(&reference.json).len()
     );
     let shown = sd.run(&["show", &id, "--store", "store", "--all-rows", "--json"]);
+    let mut shown_keys = keys(&shown.json);
+    shown_keys.sort();
     shard_keys.sort();
-    assert_eq!(keys(&shown.json), shard_keys);
+    assert_eq!(shown_keys, shard_keys);
     assert_eq!(keys(&shown.json), keys(&reference.json));
     sd.assert_fsck_clean();
+}
+
+#[test]
+fn shards_refuse_a_different_storybook_and_incomplete_builds_refuse_review_all() {
+    let _serial = ONE_CHROMIUM_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(original) = storybook("react") else {
+        return;
+    };
+    let sd = GitlessWorkdir::new();
+    let storybook = sd.path().join("storybook-static");
+    copy_dir(&original, &storybook);
+    let created = sd.run(&[
+        "build",
+        "create",
+        "--storybook",
+        storybook.to_str().unwrap(),
+        "--store",
+        "store",
+        "--shards",
+        "2",
+        "--branch",
+        "main",
+        "--json",
+    ]);
+    assert_eq!(created.code, 0, "{}", created.stderr);
+    let id = created.json["id"].as_str().unwrap().to_owned();
+
+    let review_all = sd.run(&[
+        "review", "accept", "--build", &id, "--store", "store", "--all", "--json",
+    ]);
+    assert_eq!(review_all.code, 3, "{}", review_all.stderr);
+    assert!(
+        review_all.stderr.contains("incomplete build"),
+        "{}",
+        review_all.stderr
+    );
+
+    let index_path = storybook.join("index.json");
+    let mut index: Value =
+        serde_json::from_str(&std::fs::read_to_string(&index_path).unwrap()).unwrap();
+    let removed = index["entries"]
+        .as_object_mut()
+        .unwrap()
+        .remove("button--secondary");
+    assert!(removed.is_some(), "the fixture index has button--secondary");
+    std::fs::write(&index_path, index.to_string()).unwrap();
+    let drifted = sd.capture(&storybook, &["--build", &id, "--shard", "0/2"]);
+    assert_eq!(drifted.code, 3, "{}", drifted.stderr);
+    assert!(
+        drifted.stderr.contains("stories differ"),
+        "{}",
+        drifted.stderr
+    );
+    let status = sd.run(&["finalize", &id, "--store", "store", "--json"]);
+    assert_eq!(
+        status.json["summary"]["missing_shards"],
+        serde_json::json!([0, 1]),
+        "the refused shard wrote nothing"
+    );
 }
 
 #[test]
@@ -474,7 +556,7 @@ fn every_framework_lists_the_same_stories() {
         })
         .collect();
     for list in &lists {
-        assert_eq!(list.len(), 9, "{list:?}");
+        assert_eq!(list.len(), 11, "{list:?}");
         assert_eq!(list, &lists[0]);
     }
 }

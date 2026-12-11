@@ -6,7 +6,8 @@ use futures_util::future::join_all;
 use storydiff_capture::{Browser, BrowserOptions, apply_filter, discover};
 use storydiff_core::{
     BuildHeader, EnvFingerprint, FilterConfig, GitInfo, RunDefaults, SCHEMA_VERSION, ShardResult,
-    SkipReason, SnapshotResult, StoryEntry, StoryId, Verdict, build_status, exit_code, rows_status,
+    SkipReason, SnapshotResult, StoryEntry, StoryId, StoryIndex, Verdict, build_status, exit_code,
+    rows_status, story_list_hash,
 };
 use storydiff_store::{BaselineSelector, BaselineView, GitHistory, Store};
 
@@ -88,8 +89,8 @@ pub async fn run(
             (header, baseline, selected, 0)
         }
         Some(shard) => {
-            let (header, baseline) = join_shard(config, store, shard, &env).await?;
-            let selected = apply_filter(storybook.index.clone(), &header.filter)?;
+            let (header, baseline, selected) =
+                join_shard(config, store, shard, &env, &storybook.index).await?;
             (header, baseline, selected, shard.index)
         }
     };
@@ -111,7 +112,7 @@ pub async fn run(
         build = %header.id,
         stories = stories.len(),
         workers,
-        baseline = ?baseline.as_ref().map(|b| b.build),
+        baseline = ?baseline.as_ref().map(|b| b.build.to_string()),
         "capturing"
     );
     let ctx = Ctx {
@@ -134,7 +135,7 @@ pub async fn run(
         &rows,
         stories,
         &selected.entries,
-        &storybook.index.entries,
+        &storybook.all_entries,
         index == 0,
     ));
     rows.sort_by(|a, b| a.key.cmp(&b.key));
@@ -168,13 +169,15 @@ pub async fn run(
     })
 }
 
-/// Loads the build a shard belongs to and the baseline its header fixed.
+/// Loads the build a shard belongs to, the baseline its header pinned, and the stories it covers,
+/// which must be the list the build was created over.
 async fn join_shard(
     config: &RunConfig,
     store: &Store,
     shard: ShardSpec,
     env: &EnvFingerprint,
-) -> Result<(BuildHeader, Option<BaselineView>), EngineError> {
+    index: &StoryIndex,
+) -> Result<(BuildHeader, Option<BaselineView>, StoryIndex), EngineError> {
     let build = show_build(store, &shard.build_id).await?;
     let header = build.header;
     if shard.count != header.shard_count || shard.index >= shard.count {
@@ -198,15 +201,26 @@ async fn join_shard(
     if &header.env != env {
         tracing::warn!(build_env = ?header.env, shard_env = ?env, "shard runs in a different environment than the build header");
     }
-    let baseline = match header.baseline {
-        Some(id) => {
+    let selected = apply_filter(index.clone(), &header.filter)?;
+    if let Some(expected) = header.storybook.story_list_hash {
+        if story_list_hash(&selected.entries) != expected {
+            return Err(EngineError::Usage(format!(
+                "this Storybook's stories differ from the ones build {} was created over; every \
+                 shard must run against the same Storybook build",
+                header.id
+            )));
+        }
+    }
+    let baseline = match (header.baseline, &header.baseline_reviews) {
+        (Some(id), Some(reviews)) => Some(store.resolve_baseline_pinned(&id, reviews).await?),
+        (Some(id), None) => {
             store
                 .resolve_baseline(&BaselineSelector::Build(id), None)
                 .await?
         }
-        None => None,
+        (None, _) => None,
     };
-    Ok((header, baseline))
+    Ok((header, baseline, selected))
 }
 
 /// Work items for the tabs: runs of stories from one CSF file, small enough that tabs pulling
@@ -240,9 +254,9 @@ fn untouched_baseline_rows(
     let known: BTreeMap<&StoryId, &StoryEntry> = known.iter().map(|s| (&s.id, s)).collect();
     baseline
         .images
-        .iter()
-        .filter(|(key, _)| !covered.contains(key))
-        .filter_map(|(key, base)| {
+        .keys()
+        .filter(|key| !covered.contains(key))
+        .filter_map(|key| {
             let story = &key.story_id;
             let verdict = if ran.contains(story) {
                 Verdict::Removed
@@ -259,7 +273,7 @@ fn untouched_baseline_rows(
                 key.clone(),
                 known.get(story).copied(),
                 verdict,
-                Some(*base),
+                Some(baseline),
             ))
         })
         .collect()
@@ -293,6 +307,57 @@ mod tests {
                 .all(|c| c.iter().all(|s| s.import_path == c[0].import_path))
         );
         assert!(csf_chunks(&[], 4).is_empty());
+    }
+
+    #[test]
+    fn untouched_baselines_keep_their_rects_or_are_removed() {
+        use storydiff_core::{Browser, Digest, ImageRef, PixelHash, Rect, SnapshotKey};
+        let image = ImageRef {
+            blob: storydiff_core::BlobId(Digest::from_bytes([1; 32])),
+            pixels: PixelHash(Digest::from_bytes([2; 32])),
+            width: 10,
+            height: 10,
+            bytes: 100,
+        };
+        let filtered: SnapshotKey = "kept--story@default@chromium".parse().unwrap();
+        let deleted: SnapshotKey = "gone--story@default@chromium".parse().unwrap();
+        let rects = vec![Rect {
+            x: 1,
+            y: 2,
+            width: 3,
+            height: 4,
+        }];
+        let baseline = BaselineView {
+            build: "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap(),
+            env: EnvFingerprint {
+                os: "macos".into(),
+                arch: "aarch64".into(),
+                browser: Browser::Chromium,
+                browser_version: "1".into(),
+                storydiff_version: "0".into(),
+            },
+            images: [(filtered.clone(), image), (deleted.clone(), image)].into(),
+            ignore_rects: [(filtered.clone(), rects.clone())].into(),
+            review_ids: Vec::new(),
+        };
+        let known = [story("kept--story", "kept.js")];
+
+        let rows = untouched_baseline_rows(Some(&baseline), &[], &[], &[], &known, true);
+        let [gone, kept] = rows.as_slice() else {
+            panic!("{rows:?}");
+        };
+        assert_eq!(gone.key, deleted);
+        assert_eq!(gone.verdict, Verdict::Removed);
+        assert!(gone.baseline_ignore_rects.is_empty());
+        assert_eq!(
+            kept.verdict,
+            Verdict::Skipped {
+                reason: SkipReason::Filtered
+            }
+        );
+        assert_eq!(kept.baseline, Some(image));
+        assert_eq!(kept.baseline_ignore_rects, rects);
+        assert!(untouched_baseline_rows(Some(&baseline), &[], &[], &[], &known, false).is_empty());
     }
 
     #[test]

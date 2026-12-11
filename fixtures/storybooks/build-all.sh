@@ -15,6 +15,8 @@ expected_ids=(
   chromatic-params--responsive
   chromatic-params--delayed
   broken--throws
+  globals--locale
+  globals--locale-expected
 )
 
 for fw in "${frameworks[@]}"; do

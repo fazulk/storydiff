@@ -201,8 +201,9 @@ pub struct RunArgs {
     /// Browser tabs capturing in parallel [default: CPU count, at most 8].
     #[arg(long)]
     pub concurrency: Option<u16>,
-    /// `hybrid` proves sameness in a reused tab and confirms differences in a fresh one;
-    /// `cold` captures every snapshot in a fresh tab.
+    /// `hybrid` accepts an exact match captured in a reused tab and confirms everything else,
+    /// tolerated differences included, in a fresh browser context; `cold` captures every
+    /// snapshot in its own fresh browser context, for strict per-snapshot isolation.
     #[arg(long, value_enum, default_value_t = Nav::Hybrid)]
     pub nav: Nav,
     /// Build created by `storydiff build create`; required with `--shard`.

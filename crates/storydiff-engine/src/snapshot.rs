@@ -59,6 +59,14 @@ struct Capture {
     truncated: bool,
 }
 
+/// A hot capture that could not prove sameness, kept so a matching cold capture can reuse it.
+struct HotCompare {
+    pixels: PixelHash,
+    masked_pixels: PixelHash,
+    ignore_rects: Vec<Rect>,
+    outcome: Outcome,
+}
+
 enum Outcome {
     Same(MatchTier),
     Changed {
@@ -116,7 +124,7 @@ impl Ctx<'_> {
             .into_iter()
             .flat_map(|b| b.images.iter())
             .filter(|(key, _)| key.story_id == story.id)
-            .map(|(key, base)| row(key.clone(), Some(story), verdict.clone(), Some(*base)))
+            .map(|(key, _)| row(key.clone(), Some(story), verdict.clone(), self.baseline))
             .collect();
         if rows.is_empty() {
             let key = SnapshotKey {
@@ -134,9 +142,7 @@ impl Ctx<'_> {
         worker: &mut Worker,
         spec: &SnapshotSpec,
     ) -> Result<SnapshotResult, EngineError> {
-        let key = spec.key();
-        let base = self.baseline.and_then(|b| b.images.get(&key)).copied();
-        let mut row = row(key, Some(&spec.story), Verdict::New, base);
+        let mut row = row(spec.key(), Some(&spec.story), Verdict::New, self.baseline);
         row.verdict = match self.evaluate(worker, spec, &mut row).await {
             Ok(verdict) => verdict,
             Err(Fail::Snapshot(err)) => Verdict::Errored(err),
@@ -167,19 +173,25 @@ impl Ctx<'_> {
                         ));
                     }
                     let capture = identify(shot, NavKind::Hot).await?;
-                    match self.compare(&capture, &base, spec, &row.key).await? {
-                        Outcome::Same(tier) => {
-                            return Ok(unchanged(
-                                row,
-                                &capture.ignore_rects,
-                                capture.truncated,
-                                tier,
-                            ));
-                        }
-                        changed => {
-                            hot = Some((capture.image.pixels, capture.masked_pixels, changed))
-                        }
+                    let outcome = self.compare(&capture, &base, spec, &row.key).await?;
+                    // A reused tab proves sameness only by an exact match; anything else,
+                    // a tolerated difference included, is confirmed cold.
+                    if let Outcome::Same(tier @ (MatchTier::FileHash | MatchTier::PixelHash)) =
+                        outcome
+                    {
+                        return Ok(unchanged(
+                            row,
+                            &capture.ignore_rects,
+                            capture.truncated,
+                            tier,
+                        ));
                     }
+                    hot = Some(HotCompare {
+                        pixels: capture.image.pixels,
+                        masked_pixels: capture.masked_pixels,
+                        ignore_rects: normalized(capture.ignore_rects),
+                        outcome,
+                    });
                 }
                 Err(ShootError::Snapshot(err)) => {
                     tracing::debug!(key = %row.key, %err.message, "hot capture failed; confirming cold")
@@ -188,20 +200,25 @@ impl Ctx<'_> {
             }
         }
 
-        let Some(base) = row.baseline else {
-            let cold = identify(self.shoot_cold(spec, row).await?, NavKind::Cold).await?;
+        let baseline = row.baseline;
+        let cold = self.confirm_cold(spec, baseline.as_ref(), row).await?;
+        let Some(base) = baseline else {
             row.ignore_rects = cold.ignore_rects;
             row.truncated = cold.truncated;
             self.store.put_blob(cold.png).await?;
             row.head = Some(cold.image);
             return Ok(Verdict::New);
         };
-        let cold = self.confirm_cold(spec, &base, row).await?;
         row.hot_mismatch = hot
             .as_ref()
-            .is_some_and(|(_, masked, _)| *masked != cold.masked_pixels);
+            .is_some_and(|hot| hot.masked_pixels != cold.masked_pixels);
         let outcome = match hot {
-            Some((pixels, _, outcome)) if pixels == cold.image.pixels => outcome,
+            Some(hot)
+                if hot.pixels == cold.image.pixels
+                    && hot.ignore_rects == normalized(cold.ignore_rects.clone()) =>
+            {
+                hot.outcome
+            }
             _ => self.compare(&cold, &base, spec, &row.key).await?,
         };
         match outcome {
@@ -239,14 +256,14 @@ impl Ctx<'_> {
     async fn confirm_cold(
         &self,
         spec: &SnapshotSpec,
-        base: &ImageRef,
+        base: Option<&ImageRef>,
         row: &mut SnapshotResult,
     ) -> Result<Capture, Fail> {
         let attempts = self.stability_attempts.max(1);
         let mut last: Option<Capture> = None;
         for _ in 0..attempts {
             let cold = identify(self.shoot_cold(spec, row).await?, NavKind::Cold).await?;
-            let agrees = cold.image.pixels == base.pixels
+            let agrees = base.is_some_and(|base| cold.image.pixels == base.pixels)
                 || last
                     .as_ref()
                     .is_some_and(|prev| prev.masked_pixels == cold.masked_pixels);
@@ -292,8 +309,7 @@ impl Ctx<'_> {
         if let Some(base_rects) = self.baseline.and_then(|b| b.ignore_rects.get(key)) {
             rects.extend(base_rects);
         }
-        rects.sort_by_key(|r| (r.y, r.x, r.height, r.width));
-        rects.dedup();
+        let rects = normalized(rects);
         let opts = spec.diff;
         let config_hash = opts.cache_key(&rects);
         if let Some(cached) = self
@@ -345,22 +361,32 @@ impl Ctx<'_> {
     }
 }
 
+fn normalized(mut rects: Vec<Rect>) -> Vec<Rect> {
+    rects.sort_by_key(|r| (r.y, r.x, r.height, r.width));
+    rects.dedup();
+    rects
+}
+
+/// A row for `key` carrying its baseline image and that image's ignore rects, if any.
 pub(crate) fn row(
     key: SnapshotKey,
     story: Option<&StoryEntry>,
     verdict: Verdict,
-    baseline: Option<ImageRef>,
+    baseline: Option<&BaselineView>,
 ) -> SnapshotResult {
     SnapshotResult {
+        baseline: baseline.and_then(|b| b.images.get(&key)).copied(),
+        baseline_ignore_rects: baseline
+            .and_then(|b| b.ignore_rects.get(&key))
+            .cloned()
+            .unwrap_or_default(),
         key,
         title: story.map(|s| s.title.clone()).unwrap_or_default(),
         name: story.map(|s| s.name.clone()).unwrap_or_default(),
         import_path: story.map(|s| s.import_path.clone()).unwrap_or_default(),
         verdict,
-        baseline,
         head: None,
         ignore_rects: Vec::new(),
-        baseline_ignore_rects: Vec::new(),
         hot_mismatch: false,
         unstable: false,
         truncated: false,

@@ -5,8 +5,8 @@ use rayon::prelude::*;
 use serde_json::{Value, json};
 use storydiff_core::{DiffOptions, ExitCode};
 use storydiff_image::{
-    PngLevel, RgbaImage, blob_id, compare_pair_png, decode_png, diff_rgba, encode_indexed_mask,
-    encode_png, pixel_hash,
+    PngLevel, RgbaImage, blob_id, checked_pixels, compare_pair_png, decode_png, diff_rgba,
+    encode_indexed_mask, encode_png, pixel_hash,
 };
 
 use crate::args::BenchArgs;
@@ -49,9 +49,10 @@ struct Timing {
     max: f64,
 }
 
-fn time<T>(runs: u32, mut f: impl FnMut() -> T) -> Timing {
-    black_box(f());
-    let mut samples: Vec<f64> = (0..runs.max(1))
+/// Times `runs` calls after one warmup and returns the warmup's output alongside.
+fn time<T>(runs: u32, mut f: impl FnMut() -> T) -> (Timing, T) {
+    let warmup = black_box(f());
+    let mut samples: Vec<f64> = (0..runs)
         .map(|_| {
             let started = Instant::now();
             black_box(f());
@@ -59,17 +60,26 @@ fn time<T>(runs: u32, mut f: impl FnMut() -> T) -> Timing {
         })
         .collect();
     samples.sort_by(f64::total_cmp);
-    Timing {
-        median: samples[samples.len() / 2],
+    let mid = samples.len() / 2;
+    let median = if samples.len() % 2 == 0 {
+        (samples[mid - 1] + samples[mid]) / 2.0
+    } else {
+        samples[mid]
+    };
+    let timing = Timing {
+        median,
         min: samples[0],
         max: samples[samples.len() - 1],
-    }
+    };
+    (timing, warmup)
 }
 
 pub fn run(args: &BenchArgs) -> Outcome {
-    if args.width == 0 || args.height == 0 {
-        return Err(Failure::usage("--width and --height must be positive"));
+    if args.runs == 0 {
+        return Err(Failure::usage("--runs must be at least 1"));
     }
+    checked_pixels(args.width, args.height)
+        .map_err(|e| Failure::usage(format!("--width and --height: {e}")))?;
     let encode = |img: &RgbaImage| {
         encode_png(img, PngLevel::Fast).map_err(|e| Failure::infra(e.to_string()))
     };
@@ -80,23 +90,23 @@ pub fn run(args: &BenchArgs) -> Outcome {
     let head_png = encode(&one_percent)?;
     let same = base.clone();
     let opts = DiffOptions::default();
-    let with_aa = DiffOptions {
+    let include_aa = DiffOptions {
         include_aa: true,
         ..opts
     };
 
     let runs = args.runs;
     let cases: Vec<(&str, Timing)> = vec![
-        ("tier0_blake3_png", time(runs, || blob_id(&base_png))),
-        ("png_decode", time(runs, || decode_png(&base_png))),
-        ("pixel_hash", time(runs, || pixel_hash(&base))),
+        ("tier0_blake3_png", time(runs, || blob_id(&base_png)).0),
+        ("png_decode", time(runs, || decode_png(&base_png)).0),
+        ("pixel_hash", time(runs, || pixel_hash(&base)).0),
         (
             "diff_identical",
-            time(runs, || diff_rgba(&base, &same, &[], &opts, false)),
+            time(runs, || diff_rgba(&base, &same, &[], &opts, false)).0,
         ),
         (
             "diff_1pct_stats",
-            time(runs, || diff_rgba(&base, &one_percent, &[], &opts, false)),
+            time(runs, || diff_rgba(&base, &one_percent, &[], &opts, false)).0,
         ),
         (
             "diff_1pct_artifacts_encoded",
@@ -105,26 +115,31 @@ pub fn run(args: &BenchArgs) -> Outcome {
                 let mask = out.mask.as_ref().map(encode_indexed_mask);
                 let overlay = out.overlay.as_ref().map(|o| encode_png(o, PngLevel::Fast));
                 (mask, overlay)
-            }),
+            })
+            .0,
         ),
         (
-            "diff_100pct_aa_off",
-            time(runs, || diff_rgba(&base, &everything, &[], &opts, false)),
+            "diff_100pct_aa_detect",
+            time(runs, || diff_rgba(&base, &everything, &[], &opts, false)).0,
         ),
         (
-            "diff_100pct_aa_on",
-            time(runs, || diff_rgba(&base, &everything, &[], &with_aa, false)),
+            "diff_100pct_include_aa",
+            time(runs, || {
+                diff_rgba(&base, &everything, &[], &include_aa, false)
+            })
+            .0,
         ),
     ];
     let pairs: Vec<(&[u8], &[u8])> = (0..BATCH)
         .map(|_| (base_png.as_slice(), head_png.as_slice()))
         .collect();
-    let batch = time(runs, || {
+    let (batch, compared) = time(runs, || {
         pairs
             .par_iter()
-            .map(|(b, h)| compare_pair_png(b, h, &[], &opts).is_ok())
-            .count()
+            .map(|(b, h)| compare_pair_png(b, h, &[], &opts))
+            .collect::<Result<Vec<_>, _>>()
     });
+    compared.map_err(|e| Failure::infra(format!("batch comparison failed: {e}")))?;
     let per_second = BATCH as f64 / (batch.median / 1000.0);
 
     let row = |name: &str, t: &Timing| json!({ "name": name, "median_ms": t.median, "min_ms": t.min, "max_ms": t.max });
