@@ -29,7 +29,7 @@ pub trait ObjectStore: Send + Sync {
 
 const TMP_DIR: &str = ".tmp";
 
-fn validate_key(key: &str) -> Result<(), StoreError> {
+pub(crate) fn validate_key(key: &str) -> Result<(), StoreError> {
     let valid = !key.is_empty()
         && key.split('/').enumerate().all(|(i, segment)| {
             !matches!(segment, "" | "." | "..")

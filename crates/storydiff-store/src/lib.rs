@@ -5,8 +5,11 @@ mod fsck;
 mod git;
 mod object_store;
 mod repository;
+mod s3;
 
+use std::fmt;
 use std::io;
+use std::path::PathBuf;
 
 use storydiff_core::{BuildId, EventId, SnapshotKey};
 use thiserror::Error;
@@ -15,6 +18,38 @@ pub use fsck::FsckReport;
 pub use git::{GitHistory, LocalGit};
 pub use object_store::{FsObjectStore, ObjectStore, PutOutcome};
 pub use repository::{BaselineSelector, BaselineView, CachedDiff, LoadedBuild, Store};
+pub use s3::{S3Config, S3ObjectStore, S3Uri};
+
+/// Where a store lives: a local directory or `s3://bucket[/prefix]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreLocation {
+    Fs(PathBuf),
+    S3(S3Uri),
+}
+
+impl StoreLocation {
+    /// `s3://` selects S3, any other `scheme://` is refused, and everything else is a path.
+    pub fn parse(s: &str) -> Result<Self, StoreError> {
+        if s.starts_with("s3://") {
+            S3Uri::parse(s).map(Self::S3)
+        } else if let Some((scheme, _)) = s.split_once("://") {
+            Err(StoreError::Config(format!(
+                "unsupported store URI scheme {scheme:?}; use a directory or s3://bucket[/prefix]"
+            )))
+        } else {
+            Ok(Self::Fs(PathBuf::from(s)))
+        }
+    }
+}
+
+impl fmt::Display for StoreLocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fs(path) => path.display().fmt(f),
+            Self::S3(uri) => uri.fmt(f),
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -56,10 +91,53 @@ pub enum StoreError {
         build: BuildId,
         keys: Vec<SnapshotKey>,
     },
+    #[error("store configuration: {0}")]
+    Config(String),
+    #[error(
+        "remote store request for {key:?} failed{}: {message}",
+        .status.map(|s| format!(" with HTTP {s}")).unwrap_or_default()
+    )]
+    Remote {
+        key: String,
+        status: Option<u16>,
+        message: String,
+    },
     #[error("shard {index}-of-{count} does not fit build {build}")]
     InvalidShard {
         build: BuildId,
         index: u32,
         count: u32,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_location_tells_s3_uris_from_paths() {
+        assert_eq!(
+            StoreLocation::parse(".storydiff").unwrap(),
+            StoreLocation::Fs(".storydiff".into())
+        );
+        assert_eq!(
+            StoreLocation::parse("/tmp/s3:/x").unwrap(),
+            StoreLocation::Fs("/tmp/s3:/x".into())
+        );
+        let s3 = StoreLocation::parse("s3://bucket/team/ci").unwrap();
+        assert_eq!(
+            s3,
+            StoreLocation::S3(S3Uri {
+                bucket: "bucket".into(),
+                prefix: "team/ci/".into()
+            })
+        );
+        assert_eq!(s3.to_string(), "s3://bucket/team/ci");
+        for bad in ["s3://", "s3://b/../x", "gs://bucket", "https://host/x"] {
+            assert!(
+                matches!(StoreLocation::parse(bad), Err(StoreError::Config(_))),
+                "accepted {bad:?}"
+            );
+        }
+    }
 }

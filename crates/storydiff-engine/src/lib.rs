@@ -124,9 +124,11 @@ impl EngineError {
                 | CaptureInfraError::Url(_)
                 | CaptureInfraError::Index(_),
             )
-            | Self::Store(StoreError::BuildNotFound(_) | StoreError::IncompleteBuild(_)) => {
-                ExitCode::UsageOrConfig
-            }
+            | Self::Store(
+                StoreError::BuildNotFound(_)
+                | StoreError::IncompleteBuild(_)
+                | StoreError::Config(_),
+            ) => ExitCode::UsageOrConfig,
             Self::Capture(_) | Self::Store(_) | Self::Image(_) | Self::MissingBlob(_) => {
                 ExitCode::Infrastructure
             }

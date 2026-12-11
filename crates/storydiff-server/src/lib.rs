@@ -72,7 +72,11 @@ pub enum ServerError {
 impl ServerError {
     pub fn exit_code(&self) -> ExitCode {
         match self {
-            Self::Store(StoreError::BuildNotFound(_) | StoreError::IncompleteBuild(_))
+            Self::Store(
+                StoreError::BuildNotFound(_)
+                | StoreError::IncompleteBuild(_)
+                | StoreError::Config(_),
+            )
             | Self::Bind { .. } => ExitCode::UsageOrConfig,
             _ => ExitCode::Infrastructure,
         }

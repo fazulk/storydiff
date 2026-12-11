@@ -17,6 +17,7 @@ use storydiff_core::{
 use crate::StoreError;
 use crate::git::GitHistory;
 use crate::object_store::{FsObjectStore, ObjectStore, PutOutcome};
+use crate::s3::{S3Config, S3ObjectStore};
 
 pub(crate) const STORE_META_KEY: &str = "store.json";
 pub(crate) const FORMAT: u32 = 1;
@@ -128,23 +129,35 @@ pub struct Store {
 }
 
 impl Store {
+    /// Opens the store in `backend`, initializing it when `store.json` is missing.
     pub async fn open(backend: Arc<dyn ObjectStore>) -> Result<Self, StoreError> {
+        if let Some(store) = Self::open_existing(Arc::clone(&backend)).await? {
+            return Ok(store);
+        }
+        let store = Self { backend };
+        let meta = StoreMeta {
+            schema: SCHEMA_VERSION,
+            format: FORMAT,
+        };
+        store.put_json_once(STORE_META_KEY, &meta).await?;
+        Ok(store)
+    }
+
+    /// Opens the store in `backend` without writing anything; `None` when it has no `store.json`.
+    pub async fn open_existing(backend: Arc<dyn ObjectStore>) -> Result<Option<Self>, StoreError> {
         let store = Self { backend };
         match store.get_json::<StoreMeta>(STORE_META_KEY).await? {
-            Some(meta) => check_meta(&meta)?,
-            None => {
-                let meta = StoreMeta {
-                    schema: SCHEMA_VERSION,
-                    format: FORMAT,
-                };
-                store.put_json_once(STORE_META_KEY, &meta).await?;
-            }
+            Some(meta) => check_meta(&meta).map(|()| Some(store)),
+            None => Ok(None),
         }
-        Ok(store)
     }
 
     pub async fn open_fs(path: impl Into<PathBuf>) -> Result<Self, StoreError> {
         Self::open(Arc::new(FsObjectStore::new(path))).await
+    }
+
+    pub async fn open_s3(config: S3Config) -> Result<Self, StoreError> {
+        Self::open(Arc::new(S3ObjectStore::new(config)?)).await
     }
 
     pub fn backend(&self) -> &Arc<dyn ObjectStore> {
