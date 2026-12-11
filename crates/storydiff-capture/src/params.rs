@@ -77,9 +77,8 @@ pub fn resolve_plan(story: &StoryEntry, defaults: &RunDefaults, meta: &StoryMeta
     }
 
     let mut diff = defaults.diff;
-    if let Some(threshold) = params.get("diffThreshold").and_then(Value::as_f64)
-        && (0.0..=1.0).contains(&threshold)
-    {
+    let threshold = params.get("diffThreshold").and_then(Value::as_f64);
+    if let Some(threshold) = threshold.filter(|t| (0.0..=1.0).contains(t)) {
         diff.threshold = threshold;
     }
     if let Some(include_aa) = flag(&params, "diffIncludeAntiAliasing") {
@@ -138,8 +137,10 @@ fn resolve_modes(
     default_viewport: Viewport,
     media: MediaEmulation,
 ) -> Vec<Mode> {
-    if let Some(Value::Object(modes)) = params.get("modes")
-        && !modes.is_empty()
+    if let Some(modes) = params
+        .get("modes")
+        .and_then(Value::as_object)
+        .filter(|m| !m.is_empty())
     {
         let mut resolved: Vec<Mode> = modes
             .iter()
@@ -177,8 +178,10 @@ fn resolve_modes(
         });
         return resolved;
     }
-    if let Some(Value::Array(widths)) = params.get("viewports")
-        && !widths.is_empty()
+    if let Some(widths) = params
+        .get("viewports")
+        .and_then(Value::as_array)
+        .filter(|w| !w.is_empty())
     {
         let mut modes: Vec<Mode> = widths
             .iter()

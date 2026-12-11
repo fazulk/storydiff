@@ -18,3 +18,6 @@ pub use storybook::*;
 
 /// Version stamped as `schema` on every persisted JSON document.
 pub const SCHEMA_VERSION: u32 = 1;
+
+/// Largest image, diff canvas, or screenshot accepted, checked before any pixel buffer exists.
+pub const MAX_PIXELS: u64 = 64 * 1024 * 1024;

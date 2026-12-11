@@ -2,7 +2,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
-use storydiff_capture::{Browser, Shot, Worker};
+use storydiff_capture::{Browser, ShootError, Shot, Worker};
 use storydiff_core::{
     CaptureError, CapturePhase, CompareConfigHash, DiffRecord, DiffStats, ImageRef, MatchTier,
     NavKind, NavPolicy, PixelHash, Rect, RunDefaults, SCHEMA_VERSION, SnapshotKey, SnapshotResult,
@@ -33,6 +33,15 @@ enum Fail {
 impl From<CaptureError> for Fail {
     fn from(err: CaptureError) -> Self {
         Self::Snapshot(err)
+    }
+}
+
+impl From<ShootError> for Fail {
+    fn from(err: ShootError) -> Self {
+        match err {
+            ShootError::Snapshot(err) => Self::Snapshot(err),
+            ShootError::Infra(err) => Self::Run(err.into()),
+        }
     }
 }
 
@@ -96,7 +105,8 @@ impl Ctx<'_> {
                     rows
                 }
             },
-            Err(err) => self.story_rows(story, Verdict::Errored(err)),
+            Err(ShootError::Snapshot(err)) => self.story_rows(story, Verdict::Errored(err)),
+            Err(ShootError::Infra(err)) => return Err(err.into()),
         })
     }
 
@@ -171,9 +181,10 @@ impl Ctx<'_> {
                         }
                     }
                 }
-                Err(err) => {
+                Err(ShootError::Snapshot(err)) => {
                     tracing::debug!(key = %row.key, %err.message, "hot capture failed; confirming cold")
                 }
+                Err(err @ ShootError::Infra(_)) => return Err(err.into()),
             }
         }
 
@@ -252,7 +263,7 @@ impl Ctx<'_> {
         &self,
         spec: &SnapshotSpec,
         row: &mut SnapshotResult,
-    ) -> Result<Shot, CaptureError> {
+    ) -> Result<Shot, ShootError> {
         let shot = Worker::shoot_cold(
             self.browser,
             self.base_url,

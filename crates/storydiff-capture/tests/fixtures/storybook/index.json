@@ -5,6 +5,9 @@
     "example-button--primary": {"id": "example-button--primary", "title": "Example/Button", "name": "Primary", "importPath": "./Button.stories.ts", "type": "story", "subtype": "story", "tags": ["dev", "test"]},
     "example-button--secondary": {"id": "example-button--secondary", "title": "Example/Button", "name": "Secondary", "importPath": "./Button.stories.ts", "type": "story", "subtype": "story", "tags": ["dev", "test"]},
     "example-broken--throws": {"id": "example-broken--throws", "title": "Example/Broken", "name": "Throws", "importPath": "./Broken.stories.ts", "type": "story", "subtype": "story", "tags": ["dev"]},
+    "example-hmr--invalidates": {"id": "example-hmr--invalidates", "title": "Example/Hmr", "name": "Invalidates", "importPath": "./Hmr.stories.ts", "type": "story", "subtype": "story", "tags": ["dev"]},
+    "example-locale--played": {"id": "example-locale--played", "title": "Example/Locale", "name": "Played", "importPath": "./Locale.stories.ts", "type": "story", "subtype": "story", "tags": ["dev"]},
+    "example-locale--reference": {"id": "example-locale--reference", "title": "Example/Locale", "name": "Reference", "importPath": "./Locale.stories.ts", "type": "story", "subtype": "story", "tags": ["dev"]},
     "example-hidden--opted-out": {"id": "example-hidden--opted-out", "title": "Example/Hidden", "name": "Opted Out", "importPath": "./Hidden.stories.ts", "type": "story", "subtype": "story", "tags": ["dev", "!snapshot"]}
   }
 }

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -7,15 +7,16 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use storydiff_core::{
-    CaptureError, CapturePhase, MediaType, NavKind, Rect, RunDefaults, SnapshotSpec, StoryEntry,
-    StoryId,
+    CaptureError, CapturePhase, MAX_PIXELS, MediaType, NavKind, Rect, RunDefaults, SnapshotSpec,
+    StoryEntry, StoryId, Viewport,
 };
+use thiserror::Error;
 use url::Url;
 
-use crate::AGENT_JS;
 use crate::browser::Browser;
 use crate::cdp::{Cdp, CdpError, CdpSession, PageFault, exception_text};
 use crate::params::{StoryMeta, StoryPlan, resolve_plan};
+use crate::{AGENT_JS, CaptureInfraError};
 
 /// Chromium cannot encode screenshots taller or wider than this many device pixels.
 const MAX_CAPTURE_PX: u32 = 16_384;
@@ -26,6 +27,15 @@ const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(60);
 /// before the Rust-side deadline cuts the call off.
 const AGENT_REPLY_GRACE: Duration = Duration::from_secs(2);
 const NETWORK_IDLE_CAP: Duration = Duration::from_secs(5);
+
+/// Why a capture call failed: the snapshot itself, or something that must stop the whole run.
+#[derive(Debug, Error)]
+pub enum ShootError {
+    #[error("{:?} failed during {:?}: {}", .0.nav, .0.phase, .0.message)]
+    Snapshot(CaptureError),
+    #[error(transparent)]
+    Infra(#[from] CaptureInfraError),
+}
 
 /// One captured PNG and what the page reported about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,7 +87,7 @@ impl Worker {
         &mut self,
         story: &StoryEntry,
         defaults: &RunDefaults,
-    ) -> Result<StoryPlan, CaptureError> {
+    ) -> Result<StoryPlan, ShootError> {
         let call = format!("loadStoryMeta({})", json!(story.id.as_str()));
         let meta = async {
             let tab = self.hot_tab().await?;
@@ -94,7 +104,7 @@ impl Worker {
     }
 
     /// Captures in the reused tab by switching stories over Storybook's channel.
-    pub async fn shoot_hot(&mut self, spec: &SnapshotSpec) -> Result<Shot, CaptureError> {
+    pub async fn shoot_hot(&mut self, spec: &SnapshotSpec) -> Result<Shot, ShootError> {
         let started = Instant::now();
         let new_story = self.last_story.as_ref() != Some(&spec.story.id);
         if new_story && self.stories_on_tab >= self.recycle_every {
@@ -128,7 +138,7 @@ impl Worker {
         base_url: &Url,
         spec: &SnapshotSpec,
         is_chromatic_ua: bool,
-    ) -> Result<Shot, CaptureError> {
+    ) -> Result<Shot, ShootError> {
         let started = Instant::now();
         let fail = |f: Failure| f.at(NavKind::Cold);
         let url =
@@ -282,15 +292,16 @@ fn dispose_context(cdp: Cdp, context_id: String) {
         return;
     };
     runtime.spawn(async move {
-        if let Err(err) = cdp
+        let disposed = cdp
             .send(
                 "Target.disposeBrowserContext",
                 json!({ "browserContextId": context_id }),
             )
-            .await
-            && !cdp.is_closed()
-        {
-            tracing::warn!(%err, context_id, "failed to dispose browser context");
+            .await;
+        if let Err(err) = disposed {
+            if !cdp.is_closed() {
+                tracing::warn!(%err, context_id, "failed to dispose browser context");
+            }
         }
     });
 }
@@ -326,10 +337,34 @@ async fn wait_for_agent(session: &CdpSession, deadline: Instant) -> Result<(), F
     }
 }
 
+fn fits_capture(width: u64, height: u64) -> bool {
+    let max = u64::from(MAX_CAPTURE_PX);
+    (1..=max).contains(&width) && (1..=max).contains(&height) && width * height <= MAX_PIXELS
+}
+
+/// Refuses a viewport before Chromium allocates a surface for it.
+fn check_viewport(viewport: Viewport) -> Result<(), Failure> {
+    let dpr = viewport.dpr_f64();
+    let width = (f64::from(viewport.width) * dpr).round() as u64;
+    let height = (f64::from(viewport.height) * dpr).round() as u64;
+    if fits_capture(width, height) {
+        return Ok(());
+    }
+    Err(Failure::new(
+        CapturePhase::Navigate,
+        format!(
+            "viewport {}x{} at {dpr}x is {width}x{height} device pixels; each side must be \
+             1..={MAX_CAPTURE_PX} and the area at most {MAX_PIXELS}",
+            viewport.width, viewport.height
+        ),
+    ))
+}
+
 async fn emulate(session: &CdpSession, spec: &SnapshotSpec) -> Result<(), Failure> {
     let nav = cdp_failure(CapturePhase::Navigate);
     let viewport = spec.mode.viewport;
     let media = spec.mode.media;
+    check_viewport(viewport)?;
     session
         .send(
             "Emulation.setDeviceMetricsOverride",
@@ -404,6 +439,13 @@ async fn screenshot(
     measure: &Measure,
 ) -> Result<Frame, Failure> {
     let geometry = Geometry::new(spec, measure);
+    let (width, height) = (geometry.device_width(), geometry.device_height());
+    if !fits_capture(width.into(), height.into()) {
+        return Err(Failure::new(
+            CapturePhase::Screenshot,
+            format!("a {width}x{height} screenshot exceeds the {MAX_PIXELS} pixel limit"),
+        ));
+    }
     let mut params = json!({ "format": "png" });
     if geometry.beyond_viewport {
         params["captureBeyondViewport"] = Value::Bool(true);
@@ -426,12 +468,7 @@ async fn screenshot(
     }
     Ok(Frame {
         png,
-        ignore_rects: device_rects(
-            &measure.ignore_rects,
-            geometry.dpr,
-            geometry.device_width(),
-            geometry.device_height(),
-        ),
+        ignore_rects: device_rects(&measure.ignore_rects, geometry.dpr, width, height),
         truncated: geometry.truncated,
     })
 }
@@ -499,9 +536,12 @@ async fn call_agent<T: DeserializeOwned>(
     let reply: AgentReply = serde_json::from_value(response["result"]["value"].clone())
         .map_err(|e| Failure::new(phase, format!("malformed agent reply: {e}")))?;
     if !reply.ok {
-        return Err(Failure {
-            phase: reply.phase.as_deref().map_or(phase, agent_phase),
-            message: reply.message.unwrap_or_else(|| "agent call failed".into()),
+        return Err(match reply.phase.as_deref() {
+            Some("index_invalidated") => Failure::IndexInvalidated,
+            agent => Failure::new(
+                agent.map_or(phase, agent_phase),
+                reply.message.unwrap_or_else(|| "agent call failed".into()),
+            ),
         });
     }
     serde_json::from_value(reply.value)
@@ -534,45 +574,14 @@ fn agent_args(spec: &SnapshotSpec, timeout_ms: u32) -> Value {
     })
 }
 
+/// Mode globals stay out of the URL: Storybook's URL parser drops values such as `fr-FR.UTF-8`,
+/// so the agent applies them over the channel instead.
 fn story_url(base: &Url, spec: &SnapshotSpec) -> Result<Url, url::ParseError> {
     let mut url = base.join("iframe.html")?;
-    {
-        let mut query = url.query_pairs_mut();
-        query
-            .append_pair("id", spec.story.id.as_str())
-            .append_pair("viewMode", "story");
-        if !spec.mode.globals.is_empty() {
-            query.append_pair("globals", &encode_globals(&spec.mode.globals));
-        }
-    }
+    url.query_pairs_mut()
+        .append_pair("id", spec.story.id.as_str())
+        .append_pair("viewMode", "story");
     Ok(url)
-}
-
-/// Storybook's URL globals syntax: `key:value;nested.key:value;flag:!true`.
-fn encode_globals(globals: &BTreeMap<String, Value>) -> String {
-    fn push(out: &mut Vec<String>, key: &str, value: &Value) {
-        match value {
-            Value::String(s) => out.push(format!("{key}:{s}")),
-            Value::Bool(b) => out.push(format!("{key}:!{b}")),
-            Value::Null => out.push(format!("{key}:!null")),
-            Value::Number(n) => out.push(format!("{key}:{n}")),
-            Value::Object(map) => {
-                for (k, v) in map {
-                    push(out, &format!("{key}.{k}"), v);
-                }
-            }
-            Value::Array(items) => {
-                for (i, v) in items.iter().enumerate() {
-                    push(out, &format!("{key}[{i}]"), v);
-                }
-            }
-        }
-    }
-    let mut out = Vec::new();
-    for (key, value) in globals {
-        push(&mut out, key, value);
-    }
-    out.join(";")
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -618,17 +627,19 @@ impl Geometry {
                 truncated: false,
             };
         }
-        let max_css = (f64::from(MAX_CAPTURE_PX) / dpr).floor() as u32;
+        let css_limit = |device_px: u64| (device_px as f64 / dpr).floor() as u32;
         let full_width = viewport.width.max(measure.scroll_width.ceil() as u32);
         let full_height = viewport.height.max(measure.scroll_height.ceil() as u32);
-        let css_width = full_width.min(max_css);
-        let css_height = full_height.min(max_css);
+        let css_width = full_width.min(css_limit(MAX_CAPTURE_PX.into()));
+        let device_width = (f64::from(css_width) * dpr).round().max(1.0) as u64;
+        let max_device_height = u64::from(MAX_CAPTURE_PX).min(MAX_PIXELS / device_width);
+        let css_height = full_height.min(css_limit(max_device_height));
         Self {
             css_width,
             css_height,
             dpr,
             beyond_viewport: css_width != viewport.width || css_height != viewport.height,
-            truncated: full_width > max_css || full_height > max_css,
+            truncated: full_width > css_width || full_height > css_height,
         }
     }
 
@@ -682,14 +693,17 @@ impl Frame {
 }
 
 #[derive(Debug)]
-struct Failure {
-    phase: CapturePhase,
-    message: String,
+enum Failure {
+    Snapshot {
+        phase: CapturePhase,
+        message: String,
+    },
+    IndexInvalidated,
 }
 
 impl Failure {
     fn new(phase: CapturePhase, message: impl ToString) -> Self {
-        Self {
+        Self::Snapshot {
             phase,
             message: message.to_string(),
         }
@@ -703,11 +717,14 @@ impl Failure {
         Self::new(phase, fault)
     }
 
-    fn at(self, nav: NavKind) -> CaptureError {
-        CaptureError {
-            phase: self.phase,
-            nav,
-            message: self.message,
+    fn at(self, nav: NavKind) -> ShootError {
+        match self {
+            Self::Snapshot { phase, message } => ShootError::Snapshot(CaptureError {
+                phase,
+                nav,
+                message,
+            }),
+            Self::IndexInvalidated => ShootError::Infra(CaptureInfraError::IndexInvalidated),
         }
     }
 }
@@ -734,7 +751,9 @@ fn string_field(value: &Value, key: &str) -> Result<String, Failure> {
 
 #[cfg(test)]
 mod tests {
-    use storydiff_core::{CaptureOptions, DiffOptions, Mode, Viewport};
+    use std::collections::BTreeMap;
+
+    use storydiff_core::{CaptureOptions, DiffOptions, Mode};
 
     use super::*;
 
@@ -772,36 +791,40 @@ mod tests {
     }
 
     #[test]
-    fn story_url_carries_id_and_encoded_globals() {
+    fn story_url_carries_the_id_but_never_globals() {
         let base = Url::parse("http://127.0.0.1:4000/sb/").unwrap();
-        let plain = story_url(&base, &spec(BTreeMap::new(), false, Viewport::default())).unwrap();
-        assert_eq!(
-            plain.as_str(),
-            "http://127.0.0.1:4000/sb/iframe.html?id=forms-button--primary&viewMode=story"
-        );
         let globals = BTreeMap::from([
+            ("locale".to_owned(), json!("fr-FR.UTF-8")),
             ("theme".to_owned(), json!("dark")),
-            ("rtl".to_owned(), json!(true)),
         ]);
-        let url = story_url(&base, &spec(globals, false, Viewport::default())).unwrap();
-        let pairs: Vec<(String, String)> = url.query_pairs().into_owned().collect();
-        assert_eq!(pairs[2], ("globals".into(), "rtl:!true;theme:dark".into()));
+        for globals in [BTreeMap::new(), globals] {
+            let url = story_url(&base, &spec(globals, false, Viewport::default())).unwrap();
+            assert_eq!(
+                url.as_str(),
+                "http://127.0.0.1:4000/sb/iframe.html?id=forms-button--primary&viewMode=story"
+            );
+        }
     }
 
     #[test]
-    fn globals_encode_nested_values() {
-        let globals = BTreeMap::from([
-            (
-                "backgrounds".to_owned(),
-                json!({ "value": "dark", "grid": false }),
-            ),
-            ("zoom".to_owned(), json!(2)),
-            ("tags".to_owned(), json!(["a", null])),
-        ]);
-        assert_eq!(
-            encode_globals(&globals),
-            "backgrounds.grid:!false;backgrounds.value:dark;tags[0]:a;tags[1]:!null;zoom:2"
-        );
+    fn oversized_viewports_are_refused_up_front() {
+        let viewport = |width, height, dpr_x100| Viewport {
+            width,
+            height,
+            dpr_x100,
+        };
+        assert!(check_viewport(viewport(1200, 900, 200)).is_ok());
+        assert!(check_viewport(viewport(16_384, 4096, 100)).is_ok());
+        for bad in [
+            viewport(0, 900, 100),
+            viewport(1200, 900, 0),
+            viewport(16_385, 10, 100),
+            viewport(10_000, 10, 200),
+            viewport(16_384, 4097, 100),
+            viewport(9000, 9000, 100),
+        ] {
+            assert!(check_viewport(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -831,6 +854,25 @@ mod tests {
             (huge.css_height, huge.device_height(), huge.truncated),
             (8192, 16_384, true)
         );
+
+        let square = Geometry::new(
+            &spec(BTreeMap::new(), false, viewport),
+            &measure(16_384.0, 16_384.0, 1.0),
+        );
+        assert_eq!(
+            (square.css_width, square.css_height, square.truncated),
+            (16_384, 4096, true)
+        );
+        let wide = Geometry::new(
+            &spec(BTreeMap::new(), false, viewport),
+            &measure(40_000.0, 16_384.0, 2.0),
+        );
+        assert_eq!((wide.device_width(), wide.device_height()), (16_384, 4096));
+        assert!(wide.truncated);
+        for g in [square, wide, huge] {
+            let area = u64::from(g.device_width()) * u64::from(g.device_height());
+            assert!(area <= MAX_PIXELS, "{g:?}");
+        }
 
         let cropped = Geometry::new(
             &spec(BTreeMap::new(), true, viewport),

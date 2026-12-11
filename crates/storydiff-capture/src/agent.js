@@ -9,11 +9,12 @@
     '[data-visual-test="blackout"] { background: #000 !important; color: #000 !important; }',
   ].join('\n');
   const IGNORE_SELECTORS = ['[data-chromatic="ignore"]', '.chromatic-ignore', '[data-storydiff="ignore"]'];
-  const RENDER_FAILURES = ['storyThrewException', 'storyErrored', 'storyMissing', 'storyIndexInvalidated'];
+  const INDEX_INVALIDATED = 'storyIndexInvalidated';
+  const RENDER_FAILURES = ['storyThrewException', 'storyErrored', 'storyMissing'];
   const PLAY_FAILURES = ['playFunctionThrewException', 'unhandledErrorsWhilePlaying'];
   const RECORDED = [
     'storyRendered', 'storyFinished', 'storyArgsUpdated', 'setGlobals', 'globalsUpdated', 'storyUnchanged',
-    ...RENDER_FAILURES, ...PLAY_FAILURES,
+    INDEX_INVALIDATED, ...RENDER_FAILURES, ...PLAY_FAILURES,
   ];
 
   const state = {
@@ -31,6 +32,18 @@
       super(message);
       this.phase = phase;
     }
+  }
+
+  // The run must stop, not fall back: the index the run planned from no longer matches the page.
+  function assertIndexValid() {
+    if (api.indexInvalidated) {
+      throw new AgentError('index_invalidated', 'Storybook story index was invalidated (HMR) during the run');
+    }
+  }
+
+  // Lets an intermediate render's failure fall through to the remount that replaces it.
+  function unlessFatal(error) {
+    if (error && (error.phase === 'timeout' || error.phase === 'index_invalidated')) throw error;
   }
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -74,7 +87,7 @@
 
   function record(name, payload) {
     if (name === 'storyArgsUpdated') state.argsDirty = true;
-    if (name === 'storyIndexInvalidated') api.indexInvalidated = true;
+    if (name === INDEX_INVALIDATED) api.indexInvalidated = true;
     if (name === 'setGlobals' && payload && payload.globals) state.initialGlobals = jsonSafeCopy(payload.globals) || {};
     state.events.push({ name, payload });
     for (const wake of [...state.wake]) wake();
@@ -167,6 +180,7 @@
   function waitTerminal(storyId, since, deadline) {
     const terminal = supportsStoryFinished() ? 'storyFinished' : 'storyRendered';
     return waitFor(since, deadline, ({ name, payload }) => {
+      if (name === INDEX_INVALIDATED) assertIndexValid();
       if (RENDER_FAILURES.includes(name)) throw new AgentError('render', errorMessage(name, payload));
       if (PLAY_FAILURES.includes(name)) throw new AgentError('play', errorMessage(name, payload));
       if (name !== terminal) return false;
@@ -198,6 +212,7 @@
   }
 
   async function loadStoryMeta(storyId) {
+    assertIndexValid();
     const instance = window.__STORYBOOK_PREVIEW__;
     let story = null;
     if (instance && typeof instance.loadStory === 'function') {
@@ -226,45 +241,53 @@
     const deadline = Date.now() + spec.timeoutMs;
     const channel = state.channel;
     if (!channel) throw new AgentError('navigate', 'Storybook channel is not available');
-    if (api.indexInvalidated) throw new AgentError('render', 'Storybook index was invalidated (HMR) during the run');
+    assertIndexValid();
 
     const globals = { ...state.initialGlobals, ...spec.globals };
     const globalsJson = stableJson(globals);
+    const hasModeGlobals = Object.keys(spec.globals).length > 0;
     const urlStoryId = new URLSearchParams(window.location.search).get('id');
     const adoptsColdRender = state.currentStoryId === null && urlStoryId === spec.storyId;
-    let since;
-    if (adoptsColdRender) {
-      // A fresh page is already pristine, and its story may have played already: resetting
-      // here would blur the element that play() focused.
-      since = 0;
-    } else {
-      resetPage();
-      state.events.length = 0;
-      let rerendersCurrent = false;
-      if (state.argsDirty && state.currentStoryId) {
-        channel.emit('resetStoryArgs', { storyId: state.currentStoryId });
-        rerendersCurrent = true;
-      }
-      const untouched = state.currentGlobalsJson === null && Object.keys(spec.globals).length === 0;
-      if (state.currentGlobalsJson !== globalsJson && !untouched) {
-        channel.emit('updateGlobals', { globals });
-        rerendersCurrent = true;
-        await waitFor(0, Math.min(deadline, Date.now() + 1000), (e) => e.name === 'globalsUpdated', 'globalsUpdated')
-          .catch(() => {});
-      }
-      if (state.currentStoryId === spec.storyId) {
-        // A second render via forceRemount would race the one the reset already started.
-        since = 0;
-        if (!rerendersCurrent) channel.emit('forceRemount', { storyId: spec.storyId });
+    // A fresh page without mode globals is already pristine, and its story may have played
+    // already: resetting here would blur the element that play() focused.
+    if (!adoptsColdRender || hasModeGlobals) {
+      if (adoptsColdRender) {
+        // Storybook's URL parser drops global values such as `fr-FR.UTF-8`, so cold pages boot
+        // with default globals and switch over the channel once that first render finishes.
+        await waitTerminal(spec.storyId, 0, deadline).catch(unlessFatal);
       } else {
-        since = state.events.length;
+        resetPage();
+      }
+      // resetStoryArgs and updateGlobals rerender without running play(). On the same story each
+      // rerender finishes before the next step, so none races the forceRemount that runs play().
+      const sameStory = adoptsColdRender || state.currentStoryId === spec.storyId;
+      const rerender = async (name, payload, ack) => {
+        state.events.length = 0;
+        channel.emit(name, payload);
+        if (ack) {
+          await waitFor(0, Math.min(deadline, Date.now() + 1000), (e) => e.name === ack, ack).catch(() => {});
+        }
+        if (sameStory) await waitTerminal(spec.storyId, 0, deadline).catch(unlessFatal);
+      };
+      if (state.argsDirty && state.currentStoryId) {
+        await rerender('resetStoryArgs', { storyId: state.currentStoryId });
+      }
+      const untouched = state.currentGlobalsJson === null && !hasModeGlobals;
+      if (state.currentGlobalsJson !== globalsJson && !untouched) {
+        await rerender('updateGlobals', { globals }, 'globalsUpdated');
+      }
+      state.events.length = 0;
+      if (sameStory) {
+        channel.emit('forceRemount', { storyId: spec.storyId });
+      } else {
         channel.emit('setCurrentStory', { storyId: spec.storyId, viewMode: 'story' });
       }
     }
     state.currentStoryId = spec.storyId;
     state.currentGlobalsJson = globalsJson;
     state.argsDirty = false;
-    await waitTerminal(spec.storyId, since, deadline);
+    await waitTerminal(spec.storyId, 0, deadline);
+    assertIndexValid();
     return { storyId: spec.storyId };
   }
 
@@ -333,6 +356,7 @@
 
   async function settle(spec) {
     const deadline = Date.now() + spec.timeoutMs;
+    assertIndexValid();
     injectStyle();
     if (document.fonts && document.fonts.ready) await bounded(document.fonts.ready, remaining(deadline));
     const roots = allRoots();
@@ -346,15 +370,22 @@
       video.currentTime = 0;
     }
     if (spec.waitForAriaBusy) {
-      while (document.querySelector('[aria-busy="true"]') && Date.now() < deadline) await sleep(25);
+      while (queryRoots(allRoots(), '[aria-busy="true"]').length > 0) {
+        if (Date.now() >= deadline) throw new AgentError('timeout', 'timed out waiting for aria-busy="true" to clear');
+        await sleep(25);
+      }
     }
     freezeAnimations(spec.pauseAnimationAtEnd, roots);
     if (spec.delayMs > 0) {
-      await sleep(Math.min(spec.delayMs, remaining(deadline)));
+      if (remaining(deadline) < spec.delayMs) {
+        throw new AgentError('timeout', `delay ${spec.delayMs}ms exceeds remaining capture timeout`);
+      }
+      await sleep(spec.delayMs);
       freezeAnimations(spec.pauseAnimationAtEnd, allRoots());
     }
     await frame();
     await frame();
+    assertIndexValid();
     return measure(spec);
   }
 

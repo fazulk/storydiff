@@ -1,7 +1,10 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use storydiff_capture::{Browser, BrowserOptions, StorybookSource, Worker, discover, find_browser};
+use storydiff_capture::{
+    Browser, BrowserOptions, CaptureInfraError, ShootError, StorybookSource, Worker, discover,
+    find_browser,
+};
 use storydiff_core::{
     CaptureOptions, CapturePhase, FilterConfig, NavKind, Rect, RunDefaults, StoryEntry, Viewport,
 };
@@ -47,7 +50,10 @@ async fn captures_fake_storybook_hot_and_cold() {
         [
             "example-broken--throws",
             "example-button--primary",
-            "example-button--secondary"
+            "example-button--secondary",
+            "example-hmr--invalidates",
+            "example-locale--played",
+            "example-locale--reference",
         ],
         "docs entries and !snapshot stories are filtered out"
     );
@@ -132,7 +138,9 @@ async fn captures_fake_storybook_hot_and_cold() {
         .await
         .unwrap();
     let started = Instant::now();
-    let err = worker.shoot_hot(&broken.specs[0]).await.unwrap_err();
+    let Err(ShootError::Snapshot(err)) = worker.shoot_hot(&broken.specs[0]).await else {
+        panic!("a throwing story is a snapshot failure");
+    };
     assert!(
         started.elapsed() < Duration::from_secs(3),
         "a throwing story must fail fast, not time out: {:?}",
@@ -172,4 +180,48 @@ async fn captures_fake_storybook_hot_and_cold() {
         light_again.png == light.png,
         "globals leaked between hot captures"
     );
+
+    let played = worker
+        .plan_story(story("example-locale--played"), &defaults)
+        .await
+        .unwrap();
+    let reference = worker
+        .plan_story(story("example-locale--reference"), &defaults)
+        .await
+        .unwrap();
+    let modes: Vec<&str> = played.specs.iter().map(|s| s.mode.name.as_str()).collect();
+    assert_eq!(modes, ["en", "fr"]);
+    let mut expected = Vec::new();
+    for spec in &reference.specs {
+        expected.push(worker.shoot_hot(spec).await.unwrap().png);
+    }
+    assert!(expected[0] != expected[1], "locale global had no effect");
+    for (spec, expected) in played.specs.iter().zip(&expected) {
+        let mode = spec.mode.name.as_str();
+        let hot = worker.shoot_hot(spec).await.unwrap();
+        assert!(
+            hot.png == *expected,
+            "hot {mode}: play() must run after switching globals on the same story"
+        );
+        let cold = Worker::shoot_cold(&browser, &storybook.base_url, spec, false)
+            .await
+            .unwrap();
+        assert!(
+            cold.png == *expected,
+            "cold {mode}: a dotted global must survive and play() must run with it"
+        );
+    }
+
+    let hmr = worker
+        .plan_story(story("example-hmr--invalidates"), &defaults)
+        .await
+        .unwrap();
+    assert!(matches!(
+        worker.shoot_hot(&hmr.specs[0]).await,
+        Err(ShootError::Infra(CaptureInfraError::IndexInvalidated))
+    ));
+    assert!(matches!(
+        Worker::shoot_cold(&browser, &storybook.base_url, &hmr.specs[0], false).await,
+        Err(ShootError::Infra(CaptureInfraError::IndexInvalidated))
+    ));
 }

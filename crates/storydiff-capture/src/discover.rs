@@ -13,6 +13,9 @@ const ALWAYS_EXCLUDED_TAGS: [&str; 3] = ["!storydiff", "!chromatic", "!snapshot"
 #[derive(Debug)]
 pub struct DiscoveredStorybook {
     pub index: StoryIndex,
+    /// Every story in the index before opt-out tags and the filter, so a story that opted out
+    /// can be told apart from one that was deleted.
+    pub all_entries: Vec<StoryEntry>,
     /// Root URL with a trailing slash; `iframe.html` and `index.json` resolve against it.
     pub base_url: Url,
     pub source_label: String,
@@ -32,9 +35,12 @@ pub async fn discover(
         StorybookSource::Url(url) => (None, with_trailing_slash(url), url.to_string()),
     };
     let json = fetch_index(&base_url).await?;
-    let index = apply_filter(parse_story_index(&json)?, filter)?;
+    let parsed = parse_story_index(&json)?;
+    let all_entries = parsed.entries.clone();
+    let index = apply_filter(parsed, filter)?;
     Ok(DiscoveredStorybook {
         index,
+        all_entries,
         base_url,
         source_label,
         _server: server,
@@ -239,7 +245,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("stories.json"),
-            r#"{"v":3,"stories":{"intro--page":{"id":"intro--page","name":"Page","importPath":"./Intro.mdx","kind":"Intro","parameters":{"docsOnly":true}},"header--plain":{"id":"header--plain","name":"Plain","importPath":"./Header.stories.jsx","kind":"Header"}}}"#,
+            r#"{"v":3,"stories":{"intro--page":{"id":"intro--page","name":"Page","importPath":"./Intro.mdx","kind":"Intro","parameters":{"docsOnly":true}},"header--plain":{"id":"header--plain","name":"Plain","importPath":"./Header.stories.jsx","kind":"Header"},"header--wip":{"id":"header--wip","name":"WIP","importPath":"./Header.stories.jsx","kind":"Header","tags":["!snapshot"]}}}"#,
         )
         .unwrap();
         let source = StorybookSource::StaticDir(dir.path().to_owned());
@@ -247,6 +253,8 @@ mod tests {
         assert_eq!(found.index.version, 3);
         let ids: Vec<&str> = found.index.entries.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, ["header--plain"]);
+        let all: Vec<&str> = found.all_entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(all, ["header--plain", "header--wip"]);
         assert_eq!(found.base_url.host_str(), Some("127.0.0.1"));
     }
 

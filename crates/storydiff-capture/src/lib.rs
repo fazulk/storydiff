@@ -16,7 +16,7 @@ pub use cdp::CdpError;
 pub use discover::{DiscoveredStorybook, apply_filter, discover};
 pub use params::StoryPlan;
 pub use server::{StaticServer, StorybookSource};
-pub use worker::{Shot, Worker};
+pub use worker::{ShootError, Shot, Worker};
 
 /// Browser-side runtime injected into every page with `Page.addScriptToEvaluateOnNewDocument`.
 pub(crate) const AGENT_JS: &str = include_str!("agent.js");
@@ -46,4 +46,6 @@ pub enum CaptureInfraError {
     Launch(String),
     #[error(transparent)]
     Cdp(#[from] CdpError),
+    #[error("Storybook's story index was invalidated (HMR) during the run; rerun once it settles")]
+    IndexInvalidated,
 }

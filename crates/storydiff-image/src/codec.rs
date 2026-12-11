@@ -2,10 +2,8 @@ use std::io::Cursor;
 
 use png::{BitDepth, ColorType, Compression, Transformations};
 use storydiff_core::ConfigError;
+pub use storydiff_core::MAX_PIXELS;
 use thiserror::Error;
-
-/// Largest decoded image or diff canvas accepted, checked before any pixel buffer is allocated.
-pub const MAX_PIXELS: u64 = 64 * 1024 * 1024;
 
 pub const MASK_SAME: u8 = 0;
 pub const MASK_CHANGED: u8 = 1;

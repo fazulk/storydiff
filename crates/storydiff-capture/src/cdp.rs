@@ -229,9 +229,8 @@ impl Conn {
             return;
         };
         if method == "Target.detachedFromTarget" {
-            if let Some(gone) = incoming.params["sessionId"].as_str()
-                && let Some(session) = lock(&self.sessions).remove(gone)
-            {
+            let gone = incoming.params["sessionId"].as_str();
+            if let Some(session) = gone.and_then(|id| lock(&self.sessions).remove(id)) {
                 session.update(|state| state.record(PageFault::Detached));
             }
             return;

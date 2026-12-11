@@ -208,12 +208,23 @@ fn launch_args(binary: &BrowserBinary, profile: &Path, extra: &[String]) -> Vec<
     args
 }
 
+/// Kills and reaps the Chromium process on drop, including when `launch` is cancelled mid-await.
+#[derive(Debug)]
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// A running Chromium with its browser-level CDP connection.
 ///
 /// Dropping it kills and reaps the process, then deletes the temporary profile.
 #[derive(Debug)]
 pub struct Browser {
-    child: Child,
+    _child: ChildGuard,
     cdp: Cdp,
     binary: BrowserBinary,
     options: BrowserOptions,
@@ -230,28 +241,26 @@ impl Browser {
         let profile = tempfile::Builder::new()
             .prefix("storydiff-chrome-")
             .tempdir()?;
-        let mut child = Command::new(&binary.path)
-            .args(launch_args(&binary, profile.path(), &options.extra_args))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| CaptureInfraError::Launch(format!("{}: {e}", binary.path.display())))?;
-        match connect(&mut child).await {
-            Ok((cdp, user_agent)) => Ok(Self {
-                child,
-                cdp,
-                binary,
-                options,
-                user_agent,
-                _profile: profile,
-            }),
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                Err(err)
-            }
-        }
+        let mut child = ChildGuard(
+            Command::new(&binary.path)
+                .args(launch_args(&binary, profile.path(), &options.extra_args))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| {
+                    CaptureInfraError::Launch(format!("{}: {e}", binary.path.display()))
+                })?,
+        );
+        let (cdp, user_agent) = connect(&mut child.0).await?;
+        Ok(Self {
+            _child: child,
+            cdp,
+            binary,
+            options,
+            user_agent,
+            _profile: profile,
+        })
     }
 
     pub(crate) fn cdp(&self) -> &Cdp {
@@ -268,13 +277,6 @@ impl Browser {
 
     pub(crate) fn user_agent_override(&self, is_chromatic_ua: bool) -> Option<String> {
         is_chromatic_ua.then(|| format!("{} Chromatic", self.user_agent))
-    }
-}
-
-impl Drop for Browser {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 

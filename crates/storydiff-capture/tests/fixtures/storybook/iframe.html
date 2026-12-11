@@ -22,6 +22,7 @@
     STORY_RENDERED: 'storyRendered', STORY_FINISHED: 'storyFinished', STORY_THREW_EXCEPTION: 'storyThrewException',
     STORY_MISSING: 'storyMissing', STORY_UNCHANGED: 'storyUnchanged', SET_CURRENT_STORY: 'setCurrentStory',
     FORCE_REMOUNT: 'forceRemount', UPDATE_GLOBALS: 'updateGlobals', GLOBALS_UPDATED: 'globalsUpdated', SET_GLOBALS: 'setGlobals',
+    STORY_INDEX_INVALIDATED: 'storyIndexInvalidated',
   };
   window.__STORYBOOK_MODULE_CORE_EVENTS__ = { ...EVENTS, default: EVENTS };
 
@@ -32,6 +33,7 @@
     emit(name, ...args) { setTimeout(() => (listeners[name] || []).slice().forEach((fn) => fn(...args)), 0); },
   };
 
+  const LOCALE_MODES = { en: { locale: 'en-US' }, fr: { locale: 'fr-FR.UTF-8' } };
   const DOT = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><circle cx="12" cy="12" r="10" fill="#e91e63"/></svg>');
   const stories = {
     'example-button--primary': {
@@ -51,6 +53,23 @@
       parameters: {},
       render: () => { throw new Error('kaboom'); },
     },
+    'example-hmr--invalidates': {
+      parameters: {},
+      render: () => {
+        channel.emit(EVENTS.STORY_INDEX_INVALIDATED);
+        return '<p>stale</p>';
+      },
+    },
+    // Like Storybook, play() runs on a mount or remount but not on a rerender from updateGlobals.
+    'example-locale--played': {
+      parameters: { chromatic: { modes: LOCALE_MODES } },
+      render: () => `<p>locale ${globals.locale}</p>`,
+      play: (el) => { el.insertAdjacentHTML('beforeend', '<p style="background:#0a0;color:#fff">played</p>'); },
+    },
+    'example-locale--reference': {
+      parameters: { chromatic: { modes: LOCALE_MODES } },
+      render: () => `<p>locale ${globals.locale}</p><p style="background:#0a0;color:#fff">played</p>`,
+    },
   };
   stories['example-button--primary'].parameters.circular = stories['example-button--primary'].parameters;
 
@@ -60,7 +79,7 @@
   let renderTimer = null;
   const root = document.getElementById('storybook-root');
 
-  function render(storyId) {
+  function render(storyId, { play = true } = {}) {
     current = storyId;
     clearTimeout(renderTimer);
     renderTimer = setTimeout(() => {
@@ -68,6 +87,7 @@
       if (!story) return channel.emit(EVENTS.STORY_MISSING, storyId);
       try {
         root.innerHTML = `<div class="story theme-${globals.theme}">${story.render()}</div>`;
+        if (play && story.play) story.play(root.firstElementChild);
       } catch (error) {
         root.innerHTML = '';
         return channel.emit(EVENTS.STORY_THREW_EXCEPTION, { name: error.name, message: error.message, stack: error.stack });
@@ -85,13 +105,14 @@
   channel.on(EVENTS.UPDATE_GLOBALS, ({ globals: next }) => {
     globals = { ...globals, ...next };
     channel.emit(EVENTS.GLOBALS_UPDATED, { globals });
-    if (current) render(current);
+    if (current) render(current, { play: false });
   });
 
+  // Storybook's URL parser drops values outside this alphabet, such as `fr-FR.UTF-8`.
   const params = new URLSearchParams(location.search);
   for (const pair of (params.get('globals') || '').split(';').filter(Boolean)) {
     const [key, value] = pair.split(':');
-    globals[key] = value;
+    if (/^[a-zA-Z0-9 _-]*$/.test(value)) globals[key] = value;
   }
 
   window.__STORYBOOK_ADDONS_CHANNEL__ = channel;
