@@ -1,7 +1,456 @@
+mod args;
+mod bench;
+
+use std::path::Path;
+
+use clap::Parser;
+use serde_json::{Value, json};
+use storydiff_core::{Counts, Decision, ExitCode, Reviewer, ReviewerKind, SnapshotResult, Verdict};
+use storydiff_engine::{
+    EngineError, RunOutcome, append_review, baseline_env_mismatch, create_sharded_build,
+    discover_stories, finalize_build, latest_build, run, show_build,
+};
+use storydiff_image::{ImageError, compare_pair_png};
+use storydiff_store::{LocalGit, Store};
+use tracing_subscriber::EnvFilter;
+
+use crate::args::{
+    BrowserCommand, BuildCommand, BuildCreateArgs, BuildRef, Cli, Command, DiffArgs, FinalizeArgs,
+    ReviewArgs, ReviewDecision, RunArgs, ShowArgs, StoreArgs, StoriesArgs,
+};
+
+struct Failure {
+    code: ExitCode,
+    message: String,
+}
+
+impl Failure {
+    fn usage(message: impl Into<String>) -> Self {
+        Self {
+            code: ExitCode::UsageOrConfig,
+            message: message.into(),
+        }
+    }
+
+    fn infra(message: impl Into<String>) -> Self {
+        Self {
+            code: ExitCode::Infrastructure,
+            message: message.into(),
+        }
+    }
+}
+
+impl From<EngineError> for Failure {
+    fn from(err: EngineError) -> Self {
+        Self {
+            code: err.exit_code(),
+            message: err.to_string(),
+        }
+    }
+}
+
+impl From<storydiff_store::StoreError> for Failure {
+    fn from(err: storydiff_store::StoreError) -> Self {
+        EngineError::from(err).into()
+    }
+}
+
+type Outcome = Result<ExitCode, Failure>;
+
 fn main() -> std::process::ExitCode {
-    eprintln!(
-        "storydiff {}: not implemented yet",
-        env!("CARGO_PKG_VERSION")
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            let _ = err.print();
+            return std::process::ExitCode::from(if err.use_stderr() {
+                ExitCode::UsageOrConfig as u8
+            } else {
+                0
+            });
+        }
+    };
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("warn,storydiff_engine=info")),
+        )
+        .init();
+    let code = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime.block_on(dispatch(cli.command)),
+        Err(err) => Err(Failure::infra(format!(
+            "cannot start the async runtime: {err}"
+        ))),
+    }
+    .unwrap_or_else(|failure| {
+        eprintln!("error: {}", failure.message);
+        failure.code
+    });
+    std::process::ExitCode::from(code as u8)
+}
+
+async fn dispatch(command: Command) -> Outcome {
+    match command {
+        Command::Run(args) => run_cmd(args).await,
+        Command::Diff(args) => diff_cmd(&args),
+        Command::Stories(args) => stories_cmd(args).await,
+        Command::Review(args) => review_cmd(args).await,
+        Command::Show(args) => show_cmd(args).await,
+        Command::Build(BuildCommand::Create(args)) => build_create_cmd(args).await,
+        Command::Finalize(args) => finalize_cmd(args).await,
+        Command::Browser(BrowserCommand::Path { chrome, json }) => browser_cmd(chrome, json),
+        Command::Fsck(args) => fsck_cmd(args).await,
+        Command::Bench(args) => bench::run(&args),
+    }
+}
+
+async fn open_store(path: &Path, create: bool) -> Result<Store, Failure> {
+    if !create && !path.join("store.json").is_file() {
+        return Err(Failure::usage(format!(
+            "no storydiff store at {}",
+            path.display()
+        )));
+    }
+    Ok(Store::open_fs(path).await?)
+}
+
+fn local_git() -> Option<LocalGit> {
+    std::env::current_dir().ok().map(LocalGit::new)
+}
+
+fn print_json(value: &Value) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(value).expect("JSON values always serialize")
     );
-    std::process::ExitCode::from(storydiff_core::ExitCode::UsageOrConfig as u8)
+}
+
+async fn run_cmd(args: RunArgs) -> Outcome {
+    let store = open_store(&args.build_args.store.store, true).await?;
+    let git = local_git();
+    let outcome = run(
+        &args.config(),
+        &store,
+        git.as_ref().map(|g| g as &dyn storydiff_store::GitHistory),
+    )
+    .await?;
+    if args.build_args.store.json {
+        print_json(&run_json(&outcome));
+    } else {
+        print_run(&outcome);
+    }
+    Ok(outcome.exit_code)
+}
+
+fn run_json(outcome: &RunOutcome) -> Value {
+    json!({
+        "build": outcome.header.id,
+        "baseline": outcome.header.baseline,
+        "status": outcome.status,
+        "exit_code": outcome.exit_code as u8,
+        "summary": outcome.summary,
+        "env_mismatch": outcome.env_mismatch,
+        "duration_ms": outcome.duration_ms,
+        "rows": outcome.rows,
+    })
+}
+
+fn verdict_label(verdict: &Verdict) -> String {
+    match verdict {
+        Verdict::Unchanged { .. } => "unchanged".into(),
+        Verdict::Changed(stats) => format!(
+            "changed ({} px, {:.3}%)",
+            stats.diff_pixels,
+            stats.diff_ratio * 100.0
+        ),
+        Verdict::New => "new".into(),
+        Verdict::Removed => "removed".into(),
+        Verdict::Errored(err) => format!("errored [{:?}] {}", err.phase, err.message),
+        Verdict::Skipped { reason } => format!("skipped ({reason:?})"),
+    }
+}
+
+fn print_rows<'a>(rows: impl IntoIterator<Item = &'a SnapshotResult>) {
+    for row in rows {
+        let mut flags = String::new();
+        if row.hot_mismatch {
+            flags.push_str(" [hot mismatch]");
+        }
+        if row.unstable {
+            flags.push_str(" [unstable]");
+        }
+        if row.truncated {
+            flags.push_str(" [truncated]");
+        }
+        println!(
+            "  {:<48} {}{flags}",
+            row.key.to_string(),
+            verdict_label(&row.verdict)
+        );
+    }
+}
+
+fn is_interesting(row: &SnapshotResult) -> bool {
+    !matches!(
+        row.verdict,
+        Verdict::Unchanged { .. } | Verdict::Skipped { .. }
+    ) || row.hot_mismatch
+        || row.unstable
+}
+
+fn print_run(outcome: &RunOutcome) {
+    println!("build {}", outcome.header.id);
+    if let Some(baseline) = outcome.header.baseline {
+        println!("baseline {baseline}");
+    }
+    print_rows(outcome.rows.iter().filter(|r| is_interesting(r)));
+    if let Some(summary) = &outcome.summary {
+        print_counts(&summary.counts);
+    }
+    if outcome.env_mismatch {
+        println!("warning: the baseline was captured in a different environment");
+    }
+    println!(
+        "status {} in {} ms",
+        outcome.status.as_str(),
+        outcome.duration_ms
+    );
+}
+
+fn print_counts(c: &Counts) {
+    println!(
+        "{} snapshots: {} unchanged, {} changed, {} new, {} removed, {} errored, {} skipped",
+        c.total, c.unchanged, c.changed, c.new, c.removed, c.errored, c.skipped
+    );
+}
+
+fn diff_cmd(args: &DiffArgs) -> Outcome {
+    let read = |path: &Path| {
+        std::fs::read(path).map_err(|e| Failure::usage(format!("{}: {e}", path.display())))
+    };
+    let (base, head) = (read(&args.base)?, read(&args.head)?);
+    let cmp =
+        compare_pair_png(&base, &head, &[], &args.diff.options()).map_err(|err| match err {
+            ImageError::Encode(_) | ImageError::Fetch(_) => Failure::infra(err.to_string()),
+            _ => Failure::usage(err.to_string()),
+        })?;
+    for (path, png) in [
+        (&args.overlay, &cmp.overlay_png),
+        (&args.mask, &cmp.mask_png),
+    ] {
+        if let (Some(path), Some(png)) = (path, png) {
+            std::fs::write(path, png)
+                .map_err(|e| Failure::infra(format!("{}: {e}", path.display())))?;
+        }
+    }
+    if args.json {
+        print_json(&json!({
+            "changed": cmp.changed,
+            "base": cmp.base,
+            "head": cmp.head,
+            "stats": cmp.stats,
+        }));
+    } else {
+        let s = &cmp.stats;
+        println!(
+            "{}: {} of {} pixels differ ({:.4}%), {} anti-aliased{}",
+            if cmp.changed { "changed" } else { "same" },
+            s.diff_pixels,
+            s.total_pixels,
+            s.diff_ratio * 100.0,
+            s.aa_pixels,
+            if s.size_changed { ", size changed" } else { "" }
+        );
+    }
+    Ok(if cmp.changed {
+        ExitCode::ChangesPending
+    } else {
+        ExitCode::Passed
+    })
+}
+
+async fn stories_cmd(args: StoriesArgs) -> Outcome {
+    let index = discover_stories(&args.source.storybook, &args.filter.config()).await?;
+    if args.json {
+        print_json(&json!(index));
+    } else {
+        for story in &index.entries {
+            println!("{:<48} {} / {}", story.id.as_str(), story.title, story.name);
+        }
+        eprintln!("{} stories", index.entries.len());
+    }
+    Ok(ExitCode::Passed)
+}
+
+async fn resolve_build(store: &Store, build: BuildRef) -> Result<storydiff_core::BuildId, Failure> {
+    match build {
+        BuildRef::Id(id) => Ok(id),
+        BuildRef::Latest => Ok(latest_build(store).await?),
+    }
+}
+
+async fn review_cmd(args: ReviewArgs) -> Outcome {
+    let store = open_store(&args.store.store, false).await?;
+    let build = resolve_build(&store, args.build).await?;
+    let decision = match args.decision {
+        ReviewDecision::Accept => Decision::Accept,
+        ReviewDecision::Reject => Decision::Reject,
+        ReviewDecision::Reset => Decision::Reset,
+    };
+    let reviewer = Reviewer {
+        kind: ReviewerKind::Human,
+        name: args
+            .reviewer
+            .or_else(|| std::env::var("USER").ok().filter(|u| !u.is_empty()))
+            .unwrap_or_else(|| "cli".into()),
+    };
+    let keys = (!args.all).then_some(args.key.as_slice());
+    let outcome = append_review(&store, &build, decision, keys, reviewer, args.comment).await?;
+    if args.store.json {
+        print_json(&json!({
+            "event": outcome.event,
+            "status": outcome.status,
+            "exit_code": outcome.exit_code as u8,
+        }));
+    } else {
+        println!(
+            "review {} recorded on build {build}; status {}",
+            outcome.event.id,
+            outcome.status.as_str()
+        );
+    }
+    Ok(outcome.exit_code)
+}
+
+async fn show_cmd(args: ShowArgs) -> Outcome {
+    let store = open_store(&args.store.store, false).await?;
+    let id = resolve_build(&store, args.build).await?;
+    let build = show_build(&store, &id).await?;
+    let rows: Vec<&SnapshotResult> = build
+        .rows
+        .iter()
+        .filter(|r| args.all_rows || is_interesting(r))
+        .collect();
+    if args.store.json {
+        print_json(&json!({
+            "header": build.header,
+            "summary": build.summary,
+            "status": build.status,
+            "reviews": build.reviews,
+            "rows": rows,
+        }));
+    } else {
+        let h = &build.header;
+        println!("build {} created {}", h.id, h.created_at.to_rfc3339());
+        if let Some(branch) = &h.git.branch {
+            println!("branch {branch}");
+        }
+        if let Some(commit) = &h.git.commit {
+            println!("commit {commit}");
+        }
+        if let Some(baseline) = h.baseline {
+            println!("baseline {baseline}");
+        }
+        print_rows(rows);
+        if let Some(summary) = &build.summary {
+            print_counts(&summary.counts);
+        }
+        println!(
+            "{} reviews; status {}",
+            build.reviews.len(),
+            build.status.as_str()
+        );
+    }
+    Ok(storydiff_core::exit_code(build.status, false))
+}
+
+async fn build_create_cmd(args: BuildCreateArgs) -> Outcome {
+    let store = open_store(&args.build_args.store.store, true).await?;
+    let git = local_git();
+    let header = create_sharded_build(
+        &args.build_args.config(),
+        args.shards,
+        &store,
+        git.as_ref().map(|g| g as &dyn storydiff_store::GitHistory),
+    )
+    .await?;
+    if args.build_args.store.json {
+        print_json(&json!(header));
+    } else {
+        println!("{}", header.id);
+        eprintln!(
+            "created build with {} shards; run each with `storydiff run --build {} --shard <i>/{}` (0-based)",
+            header.shard_count, header.id, header.shard_count
+        );
+    }
+    Ok(ExitCode::Passed)
+}
+
+async fn finalize_cmd(args: FinalizeArgs) -> Outcome {
+    let store = open_store(&args.store.store, false).await?;
+    let build = show_build(&store, &args.build).await?;
+    let env_mismatch = baseline_env_mismatch(&store, &build.header).await?;
+    let elapsed = chrono::Utc::now() - build.header.created_at;
+    let duration_ms = u64::try_from(elapsed.num_milliseconds()).unwrap_or(0);
+    let done = finalize_build(&store, &args.build, env_mismatch, duration_ms).await?;
+    if args.store.json {
+        print_json(&json!({
+            "summary": done.summary,
+            "status": done.status,
+            "exit_code": done.exit_code as u8,
+        }));
+    } else if done.summary.is_complete() {
+        print_counts(&done.summary.counts);
+        println!("status {}", done.status.as_str());
+    } else {
+        println!("shards still missing: {:?}", done.summary.missing_shards);
+    }
+    Ok(done.exit_code)
+}
+
+fn browser_cmd(chrome: Option<std::path::PathBuf>, json: bool) -> Outcome {
+    let binary = storydiff_capture::find_browser(chrome.as_deref())
+        .map_err(|err| Failure::infra(err.to_string()))?;
+    if json {
+        print_json(&json!({
+            "path": binary.path,
+            "name": binary.name,
+            "version": binary.version,
+            "headless_shell": binary.is_headless_shell(),
+        }));
+    } else {
+        println!("{}", binary.path.display());
+        eprintln!("{} {}", binary.name, binary.version);
+    }
+    Ok(ExitCode::Passed)
+}
+
+async fn fsck_cmd(args: StoreArgs) -> Outcome {
+    let store = open_store(&args.store, false).await?;
+    let report = store.fsck().await?;
+    if args.json {
+        print_json(&json!({
+            "ok": report.is_ok(),
+            "builds_checked": report.builds_checked,
+            "blobs_checked": report.blobs_checked,
+            "reviews_checked": report.reviews_checked,
+            "errors": report.errors,
+        }));
+    } else {
+        for error in &report.errors {
+            println!("error: {error}");
+        }
+        println!(
+            "{} builds, {} blobs, {} reviews checked; {} errors",
+            report.builds_checked,
+            report.blobs_checked,
+            report.reviews_checked,
+            report.errors.len()
+        );
+    }
+    Ok(if report.is_ok() {
+        ExitCode::Passed
+    } else {
+        ExitCode::Infrastructure
+    })
 }

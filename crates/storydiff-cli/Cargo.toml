@@ -22,6 +22,10 @@ chrono.workspace = true
 ulid.workspace = true
 url.workspace = true
 thiserror.workspace = true
+rayon.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [[bin]]
 name = "storydiff"
