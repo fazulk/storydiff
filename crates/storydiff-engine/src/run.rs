@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicUsize;
 use std::time::Instant;
 
 use futures_util::future::join_all;
-use storydiff_capture::{Browser, BrowserOptions, apply_filter, discover};
+use storydiff_capture::{Browser, BrowserOptions, CaptureInfraError, apply_filter, discover};
 use storydiff_core::{
     BuildHeader, EnvFingerprint, FilterConfig, GitInfo, RunDefaults, SCHEMA_VERSION, ShardResult,
     SkipReason, SnapshotResult, StoryEntry, StoryId, StoryIndex, Verdict, build_status, exit_code,
@@ -84,13 +84,27 @@ pub async fn run(
         None => {
             let selected = apply_filter(storybook.index.clone(), &config.filter)?;
             let label = storybook.source_label.as_str();
-            let (header, baseline) =
-                start_build(config, store, git, (label, &selected), env.clone(), 1).await?;
+            let (header, baseline) = start_build(
+                config,
+                store,
+                git,
+                (label, &selected, &storybook.all_entries),
+                env.clone(),
+                1,
+            )
+            .await?;
             (header, baseline, selected, 0)
         }
         Some(shard) => {
-            let (header, baseline, selected) =
-                join_shard(config, store, shard, &env, &storybook.index).await?;
+            let (header, baseline, selected) = join_shard(
+                config,
+                store,
+                shard,
+                &env,
+                &storybook.index,
+                &storybook.all_entries,
+            )
+            .await?;
             (header, baseline, selected, shard.index)
         }
     };
@@ -128,7 +142,11 @@ pub async fn run(
     for result in join_all((0..workers).map(|_| ctx.run_worker(&chunks, &next))).await {
         rows.extend(result?);
     }
+    let invalidated = browser.is_index_invalidated();
     drop(browser);
+    if invalidated {
+        return Err(CaptureInfraError::IndexInvalidated.into());
+    }
 
     rows.extend(untouched_baseline_rows(
         baseline.as_ref(),
@@ -177,6 +195,7 @@ async fn join_shard(
     shard: ShardSpec,
     env: &EnvFingerprint,
     index: &StoryIndex,
+    all_entries: &[StoryEntry],
 ) -> Result<(BuildHeader, Option<BaselineView>, StoryIndex), EngineError> {
     let build = show_build(store, &shard.build_id).await?;
     let header = build.header;
@@ -202,11 +221,24 @@ async fn join_shard(
         tracing::warn!(build_env = ?header.env, shard_env = ?env, "shard runs in a different environment than the build header");
     }
     let selected = apply_filter(index.clone(), &header.filter)?;
-    if let Some(expected) = header.storybook.story_list_hash {
-        if story_list_hash(&selected.entries) != expected {
+    let expected = header.storybook.story_list_hash.ok_or_else(|| {
+        EngineError::Usage(format!(
+            "build {} has no story_list_hash; recreate the build before running shards",
+            header.id
+        ))
+    })?;
+    if story_list_hash(&selected.entries) != expected {
+        return Err(EngineError::Usage(format!(
+            "this Storybook's stories differ from the ones build {} was created over; every \
+             shard must run against the same Storybook build",
+            header.id
+        )));
+    }
+    if let Some(expected_known) = header.storybook.known_story_list_hash {
+        if story_list_hash(all_entries) != expected_known {
             return Err(EngineError::Usage(format!(
-                "this Storybook's stories differ from the ones build {} was created over; every \
-                 shard must run against the same Storybook build",
+                "this Storybook's unfiltered story index differs from build {}; every shard \
+                 must run against the same Storybook build",
                 header.id
             )));
         }

@@ -8,7 +8,7 @@ mod repository;
 
 use std::io;
 
-use storydiff_core::{BuildId, SnapshotKey};
+use storydiff_core::{BuildId, EventId, SnapshotKey};
 use thiserror::Error;
 
 pub use fsck::FsckReport;
@@ -46,6 +46,8 @@ pub enum StoreError {
     BuildNotFound(BuildId),
     #[error("build {0} is not complete")]
     IncompleteBuild(BuildId),
+    #[error("pinned review {event} for build {build} is missing from the store")]
+    MissingReview { build: BuildId, event: EventId },
     #[error(
         "build {build} captured these keys in more than one shard: {}",
         .keys.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")

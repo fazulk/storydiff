@@ -161,7 +161,11 @@ pub async fn create_sharded_build(
         config,
         store,
         git,
-        (&storybook.source_label, &storybook.index),
+        (
+            &storybook.source_label,
+            &storybook.index,
+            &storybook.all_entries,
+        ),
         env_fingerprint(&binary.version),
         shard_count,
     )
@@ -287,7 +291,7 @@ async fn start_build(
     config: &RunConfig,
     store: &Store,
     git: Option<&dyn GitHistory>,
-    (source, stories): (&str, &StoryIndex),
+    (source, stories, all_entries): (&str, &StoryIndex, &[storydiff_core::StoryEntry]),
     env: EnvFingerprint,
     shard_count: u32,
 ) -> Result<(BuildHeader, Option<BaselineView>), EngineError> {
@@ -303,6 +307,7 @@ async fn start_build(
             index_version: stories.version,
             story_count: u32::try_from(stories.entries.len()).unwrap_or(u32::MAX),
             story_list_hash: Some(story_list_hash(&stories.entries)),
+            known_story_list_hash: Some(story_list_hash(all_entries)),
         },
         env,
         baseline: baseline.as_ref().map(|b| b.build),

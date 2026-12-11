@@ -31,6 +31,7 @@ fn header(id: BuildId, commit: &str, shard_count: u32) -> BuildHeader {
             index_version: 5,
             story_count: 3,
             story_list_hash: None,
+            known_story_list_hash: None,
         },
         env: EnvFingerprint {
             os: "macos".into(),
@@ -762,6 +763,27 @@ async fn open_rejects_unknown_format_and_reopens_existing_store() {
     assert!(matches!(
         Store::open_fs(other.path()).await,
         Err(StoreError::UnsupportedFormat(2))
+    ));
+}
+
+#[tokio::test]
+async fn pinned_baseline_fails_when_a_pinned_review_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open_fs(dir.path()).await.unwrap();
+    let id = build_id(1);
+    let img = image(&store, "v1").await;
+    let entry = row("a", Verdict::New, None, Some(img));
+    store.create_build(&header(id, "c1", 1)).await.unwrap();
+    store
+        .write_shard(&shard(id, 0, 1, vec![entry]))
+        .await
+        .unwrap();
+    store.finalize(&id, false, 0).await.unwrap();
+
+    let missing = EventId(Ulid::from_parts(99, 99));
+    assert!(matches!(
+        store.resolve_baseline_pinned(&id, &[missing]).await,
+        Err(StoreError::MissingReview { build, event }) if build == id && event == missing
     ));
 }
 

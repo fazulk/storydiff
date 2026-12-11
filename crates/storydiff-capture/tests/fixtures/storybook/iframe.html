@@ -61,14 +61,19 @@
       },
     },
     // Like Storybook, play() runs on a mount or remount but not on a rerender from updateGlobals.
+    // Counting plays in sessionStorage catches any cold capture that runs play() twice.
     'example-locale--played': {
       parameters: { chromatic: { modes: LOCALE_MODES } },
       render: () => `<p>locale ${globals.locale}</p>`,
-      play: (el) => { el.insertAdjacentHTML('beforeend', '<p style="background:#0a0;color:#fff">played</p>'); },
+      play: (el) => {
+        const n = Number(sessionStorage.getItem('plays') || 0) + 1;
+        sessionStorage.setItem('plays', String(n));
+        el.insertAdjacentHTML('beforeend', `<p style="background:#0a0;color:#fff">played ${n}</p>`);
+      },
     },
     'example-locale--reference': {
       parameters: { chromatic: { modes: LOCALE_MODES } },
-      render: () => `<p>locale ${globals.locale}</p><p style="background:#0a0;color:#fff">played</p>`,
+      render: () => `<p>locale ${globals.locale}</p><p style="background:#0a0;color:#fff">played 1</p>`,
     },
   };
   stories['example-button--primary'].parameters.circular = stories['example-button--primary'].parameters;

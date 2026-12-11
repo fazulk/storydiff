@@ -158,7 +158,7 @@ impl DiffOptions {
             return options;
         }
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"sdcfg-ignore1");
+        hasher.update(b"sdcfg-ignore2");
         hasher.update(options.as_bytes());
         for r in ignore_rects {
             for v in [r.x, r.y, r.width, r.height] {

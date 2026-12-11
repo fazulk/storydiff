@@ -1,6 +1,8 @@
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::json;
@@ -229,6 +231,7 @@ pub struct Browser {
     binary: BrowserBinary,
     options: BrowserOptions,
     user_agent: String,
+    index_invalidated: Arc<AtomicBool>,
     _profile: tempfile::TempDir,
 }
 
@@ -259,12 +262,21 @@ impl Browser {
             binary,
             options,
             user_agent,
+            index_invalidated: Arc::new(AtomicBool::new(false)),
             _profile: profile,
         })
     }
 
     pub(crate) fn cdp(&self) -> &Cdp {
         &self.cdp
+    }
+
+    pub fn is_index_invalidated(&self) -> bool {
+        self.index_invalidated.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn invalidation_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.index_invalidated)
     }
 
     pub fn binary(&self) -> &BrowserBinary {

@@ -80,14 +80,16 @@ async fn serve_file(root: &Path, method: &Method, uri: &Uri) -> Response {
     let Some(file) = contained_file(root, &relative).await else {
         return status(StatusCode::NOT_FOUND);
     };
-    let Ok(bytes) = tokio::fs::read(&file).await else {
-        return status(StatusCode::NOT_FOUND);
-    };
-    let length = bytes.len();
-    let body = if method == Method::HEAD {
-        Body::empty()
+    let (length, body) = if method == Method::HEAD {
+        let Ok(meta) = tokio::fs::metadata(&file).await else {
+            return status(StatusCode::NOT_FOUND);
+        };
+        (meta.len(), Body::empty())
     } else {
-        Body::from(bytes)
+        let Ok(bytes) = tokio::fs::read(&file).await else {
+            return status(StatusCode::NOT_FOUND);
+        };
+        (bytes.len() as u64, Body::from(bytes))
     };
     let mut response = Response::new(body);
     let headers = response.headers_mut();
@@ -271,6 +273,19 @@ mod tests {
             assert!(!body.contains("TOP SECRET"), "{escape} leaked");
         }
         assert_eq!(get(&server, "missing.js").await.0, 404);
+        let head = reqwest::Client::new()
+            .head(server.base_url().join("assets/app.js").unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(head.status().as_u16(), 200);
+        assert_eq!(
+            head.headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok()),
+            Some("5")
+        );
+        assert!(head.text().await.unwrap().is_empty());
         let post = reqwest::Client::new()
             .post(server.base_url().join("index.html").unwrap())
             .send()

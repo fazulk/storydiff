@@ -247,20 +247,15 @@
     const globalsJson = stableJson(globals);
     const hasModeGlobals = Object.keys(spec.globals).length > 0;
     const urlStoryId = new URLSearchParams(window.location.search).get('id');
-    const adoptsColdRender = state.currentStoryId === null && urlStoryId === spec.storyId;
+    const adoptsColdRender = state.currentStoryId === null && urlStoryId === spec.storyId && !hasModeGlobals;
     // A fresh page without mode globals is already pristine, and its story may have played
-    // already: resetting here would blur the element that play() focused.
-    if (!adoptsColdRender || hasModeGlobals) {
-      if (adoptsColdRender) {
-        // Storybook's URL parser drops global values such as `fr-FR.UTF-8`, so cold pages boot
-        // with default globals and switch over the channel once that first render finishes.
-        await waitTerminal(spec.storyId, 0, deadline).catch(unlessFatal);
-      } else {
-        resetPage();
-      }
+    // already: resetting here would blur the element that play() focused. Fresh pages with mode
+    // globals boot without `?id=`, so globals apply before the story mounts and plays once.
+    if (!adoptsColdRender) {
+      resetPage();
       // resetStoryArgs and updateGlobals rerender without running play(). On the same story each
       // rerender finishes before the next step, so none races the forceRemount that runs play().
-      const sameStory = adoptsColdRender || state.currentStoryId === spec.storyId;
+      const sameStory = state.currentStoryId === spec.storyId;
       const rerender = async (name, payload, ack) => {
         state.events.length = 0;
         channel.emit(name, payload);
@@ -374,6 +369,7 @@
         if (Date.now() >= deadline) throw new AgentError('timeout', 'timed out waiting for aria-busy="true" to clear');
         await sleep(25);
       }
+      if (Date.now() > deadline) throw new AgentError('timeout', 'timed out waiting for aria-busy="true" to clear');
     }
     freezeAnimations(spec.pauseAnimationAtEnd, roots);
     if (spec.delayMs > 0) {
@@ -381,10 +377,14 @@
         throw new AgentError('timeout', `delay ${spec.delayMs}ms exceeds remaining capture timeout`);
       }
       await sleep(spec.delayMs);
+      if (Date.now() > deadline) {
+        throw new AgentError('timeout', `delay ${spec.delayMs}ms exceeded capture timeout`);
+      }
       freezeAnimations(spec.pauseAnimationAtEnd, allRoots());
     }
     await frame();
     await frame();
+    if (Date.now() > deadline) throw new AgentError('timeout', 'settle exceeded capture timeout');
     assertIndexValid();
     return measure(spec);
   }
@@ -406,6 +406,7 @@
     loadStoryMeta: expose('render', loadStoryMeta),
     prepare: expose('render', prepare),
     settle: expose('settle', settle),
+    checkIndexValid: expose('render', async () => { assertIndexValid(); return true; }),
   };
   Object.defineProperty(window, '__storydiff', { value: api, configurable: false, enumerable: false });
 })();

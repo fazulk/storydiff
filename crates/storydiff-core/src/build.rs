@@ -35,9 +35,13 @@ pub struct StorybookInfo {
     pub source: String,
     pub index_version: u32,
     pub story_count: u32,
-    /// [`story_list_hash`] of the stories the build covers; every shard must see the same list.
+    /// [`story_list_hash`] of the selected stories the build covers; every shard must see the same list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub story_list_hash: Option<Digest>,
+    /// [`story_list_hash`] of every story in the Storybook index before filtering, so shard 0
+    /// decides `Skipped` versus `Removed` against the exact index the build was created over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_story_list_hash: Option<Digest>,
 }
 
 /// Order-sensitive hash of story ids, so shards can prove they sliced the same list.
@@ -154,6 +158,7 @@ mod tests {
                 index_version: 5,
                 story_count: 3,
                 story_list_hash: Some(Digest::from_bytes([4; 32])),
+                known_story_list_hash: Some(Digest::from_bytes([5; 32])),
             },
             env: EnvFingerprint {
                 os: "macos".into(),
@@ -179,6 +184,7 @@ mod tests {
             baseline_reviews: None,
             storybook: StorybookInfo {
                 story_list_hash: None,
+                known_story_list_hash: None,
                 ..header.storybook.clone()
             },
             ..header.clone()
@@ -186,6 +192,7 @@ mod tests {
         let json = serde_json::to_value(&legacy).unwrap();
         assert!(json.get("baseline_reviews").is_none());
         assert!(json["storybook"].get("story_list_hash").is_none());
+        assert!(json["storybook"].get("known_story_list_hash").is_none());
         assert_eq!(serde_json::from_value::<BuildHeader>(json).unwrap(), legacy);
         let meta = StoreMeta {
             schema: 1,

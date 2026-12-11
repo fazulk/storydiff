@@ -136,8 +136,7 @@ pub fn run(args: &BenchArgs) -> Outcome {
     let (batch, compared) = time(runs, || {
         pairs
             .par_iter()
-            .map(|(b, h)| compare_pair_png(b, h, &[], &opts))
-            .collect::<Result<Vec<_>, _>>()
+            .try_for_each(|(b, h)| compare_pair_png(b, h, &[], &opts).map(|_| ()))
     });
     compared.map_err(|e| Failure::infra(format!("batch comparison failed: {e}")))?;
     let per_second = BATCH as f64 / (batch.median / 1000.0);

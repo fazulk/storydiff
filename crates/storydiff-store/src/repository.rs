@@ -280,10 +280,13 @@ impl Store {
         else {
             return Ok(None);
         };
-        let shards = self.shards(build_id).await?;
         let summary = self
             .get_json::<BuildSummary>(&build_file(build_id, SUMMARY))
             .await?;
+        let shards = self.shards(build_id).await?;
+        if summary.is_some() && shards.len() != header.shard_count as usize {
+            return Err(StoreError::IncompleteBuild(*build_id));
+        }
         let reviews = self.reviews(build_id).await?;
         let mut rows: Vec<SnapshotResult> = shards.iter().flat_map(|s| s.rows.clone()).collect();
         rows.sort_by(|a, b| a.key.cmp(&b.key));
@@ -358,21 +361,36 @@ impl Store {
         id: BuildId,
         pinned: Option<&[EventId]>,
     ) -> Result<BaselineView, StoreError> {
-        let mut build = self
+        let build = self
             .load_build(&id)
             .await?
             .ok_or(StoreError::BuildNotFound(id))?;
         if build.summary.is_none() {
             return Err(StoreError::IncompleteBuild(id));
         }
-        if let Some(pinned) = pinned {
-            build.reviews.retain(|e| pinned.contains(&e.id));
-        }
+        let reviews = match pinned {
+            Some(ids) => {
+                let mut fetched = Vec::with_capacity(ids.len());
+                for event_id in ids {
+                    let event = self
+                        .get_json::<ReviewEvent>(&review_key(&id, event_id))
+                        .await?
+                        .ok_or(StoreError::MissingReview {
+                            build: id,
+                            event: *event_id,
+                        })?;
+                    fetched.push(event);
+                }
+                fetched.sort_by_key(|e| e.id);
+                fetched
+            }
+            None => build.reviews,
+        };
         let policy = build.header.accept_policy;
         let mut images = BTreeMap::new();
         let mut ignore_rects = BTreeMap::new();
         for row in &build.rows {
-            let Some((img, rects)) = effective_baseline(row, &build.reviews, policy) else {
+            let Some((img, rects)) = effective_baseline(row, &reviews, policy) else {
                 continue;
             };
             if !rects.is_empty() {
@@ -385,7 +403,7 @@ impl Store {
             env: build.header.env,
             images,
             ignore_rects,
-            review_ids: build.reviews.iter().map(|e| e.id).collect(),
+            review_ids: reviews.iter().map(|e| e.id).collect(),
         })
     }
 

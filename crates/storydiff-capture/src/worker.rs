@@ -1,4 +1,6 @@
 use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -55,6 +57,7 @@ pub struct Worker {
     base_url: Url,
     user_agent: Option<String>,
     recycle_every: u32,
+    index_invalidated: Arc<AtomicBool>,
     tab: Option<Tab>,
     stories_on_tab: u32,
     last_story: Option<StoryId>,
@@ -76,10 +79,18 @@ impl Worker {
             base_url,
             user_agent: browser.user_agent_override(browser.options().is_chromatic_ua),
             recycle_every: recycle_every.max(1),
+            index_invalidated: browser.invalidation_flag(),
             tab: None,
             stories_on_tab: 0,
             last_story: None,
         }
+    }
+
+    fn latch_failure(&self, failure: Failure) -> ShootError {
+        if matches!(failure, Failure::IndexInvalidated) {
+            self.index_invalidated.store(true, Ordering::Relaxed);
+        }
+        failure.at(NavKind::Hot)
     }
 
     /// Reads the story's merged parameters in the hot tab and resolves its snapshot specs.
@@ -88,6 +99,9 @@ impl Worker {
         story: &StoryEntry,
         defaults: &RunDefaults,
     ) -> Result<StoryPlan, ShootError> {
+        if self.index_invalidated.load(Ordering::Relaxed) {
+            return Err(ShootError::Infra(CaptureInfraError::IndexInvalidated));
+        }
         let call = format!("loadStoryMeta({})", json!(story.id.as_str()));
         let meta = async {
             let tab = self.hot_tab().await?;
@@ -98,16 +112,29 @@ impl Worker {
             Ok(meta) => Ok(resolve_plan(story, defaults, &meta)),
             Err(failure) => {
                 self.recycle();
-                Err(failure.at(NavKind::Hot))
+                Err(self.latch_failure(failure))
             }
         }
     }
 
     /// Captures in the reused tab by switching stories over Storybook's channel.
     pub async fn shoot_hot(&mut self, spec: &SnapshotSpec) -> Result<Shot, ShootError> {
+        if self.index_invalidated.load(Ordering::Relaxed) {
+            return Err(ShootError::Infra(CaptureInfraError::IndexInvalidated));
+        }
         let started = Instant::now();
         let new_story = self.last_story.as_ref() != Some(&spec.story.id);
         if new_story && self.stories_on_tab >= self.recycle_every {
+            if let Some(tab) = &self.tab {
+                if matches!(
+                    check_index_valid(&tab.session).await,
+                    Err(Failure::IndexInvalidated)
+                ) {
+                    self.index_invalidated.store(true, Ordering::Relaxed);
+                    self.recycle();
+                    return Err(ShootError::Infra(CaptureInfraError::IndexInvalidated));
+                }
+            }
             self.recycle();
         }
         let result = async {
@@ -127,7 +154,7 @@ impl Worker {
             }
             Err(failure) => {
                 self.recycle();
-                Err(failure.at(NavKind::Hot))
+                Err(self.latch_failure(failure))
             }
         }
     }
@@ -139,18 +166,27 @@ impl Worker {
         spec: &SnapshotSpec,
         is_chromatic_ua: bool,
     ) -> Result<Shot, ShootError> {
+        if browser.is_index_invalidated() {
+            return Err(ShootError::Infra(CaptureInfraError::IndexInvalidated));
+        }
         let started = Instant::now();
-        let fail = |f: Failure| f.at(NavKind::Cold);
+        let flag = browser.invalidation_flag();
+        let fail = |f: Failure| {
+            if matches!(f, Failure::IndexInvalidated) {
+                flag.store(true, Ordering::Relaxed);
+            }
+            f.at(NavKind::Cold)
+        };
         let url =
             story_url(base_url, spec).map_err(|e| fail(Failure::new(CapturePhase::Navigate, e)))?;
         let user_agent = browser.user_agent_override(is_chromatic_ua);
         let tab = Tab::open(browser.cdp(), &url, user_agent.as_deref(), Some(spec))
             .await
-            .map_err(fail)?;
+            .map_err(&fail)?;
         capture(&tab.session, spec)
             .await
             .map(|frame| frame.into_shot(NavKind::Cold, started))
-            .map_err(fail)
+            .map_err(&fail)
     }
 
     async fn hot_tab(&mut self) -> Result<&Tab, Failure> {
@@ -421,7 +457,9 @@ async fn capture(session: &CdpSession, spec: &SnapshotSpec) -> Result<Frame, Fai
         if let Some(fault) = session.fault() {
             return Err(Failure::from_fault(&fault));
         }
-        screenshot(session, spec, &measure).await
+        let frame = screenshot(session, spec, &measure).await?;
+        check_index_valid(session).await?;
+        Ok(frame)
     };
     tokio::time::timeout(timeout + AGENT_REPLY_GRACE + SCREENSHOT_TIMEOUT, run)
         .await
@@ -511,6 +549,17 @@ async fn call_agent_until<T: DeserializeOwned>(
     .await
 }
 
+async fn check_index_valid(session: &CdpSession) -> Result<(), Failure> {
+    call_agent::<bool>(
+        session,
+        "checkIndexValid()",
+        AGENT_REPLY_GRACE,
+        CapturePhase::Render,
+    )
+    .await
+    .map(|_| ())
+}
+
 async fn call_agent<T: DeserializeOwned>(
     session: &CdpSession,
     call: &str,
@@ -574,13 +623,15 @@ fn agent_args(spec: &SnapshotSpec, timeout_ms: u32) -> Value {
     })
 }
 
-/// Mode globals stay out of the URL: Storybook's URL parser drops values such as `fr-FR.UTF-8`,
-/// so the agent applies them over the channel instead.
+/// Cold URL for a story: direct `?id=` when there are no mode globals, or bare `iframe.html`
+/// when mode globals must be applied over the channel first so `play()` runs only once.
 fn story_url(base: &Url, spec: &SnapshotSpec) -> Result<Url, url::ParseError> {
     let mut url = base.join("iframe.html")?;
-    url.query_pairs_mut()
-        .append_pair("id", spec.story.id.as_str())
-        .append_pair("viewMode", "story");
+    if spec.mode.globals.is_empty() {
+        url.query_pairs_mut()
+            .append_pair("id", spec.story.id.as_str())
+            .append_pair("viewMode", "story");
+    }
     Ok(url)
 }
 
@@ -613,10 +664,11 @@ struct Geometry {
 impl Geometry {
     fn new(spec: &SnapshotSpec, measure: &Measure) -> Self {
         let viewport = spec.mode.viewport;
-        let dpr = if measure.dpr > 0.0 {
-            measure.dpr
+        let configured_dpr = viewport.dpr_f64();
+        let dpr = if measure.dpr.is_finite() {
+            configured_dpr.max(measure.dpr)
         } else {
-            viewport.dpr_f64()
+            configured_dpr
         };
         if spec.capture.crop_to_viewport {
             return Self {
@@ -791,19 +843,22 @@ mod tests {
     }
 
     #[test]
-    fn story_url_carries_the_id_but_never_globals() {
+    fn story_url_omits_id_when_mode_globals_must_apply_before_mount() {
         let base = Url::parse("http://127.0.0.1:4000/sb/").unwrap();
+        let plain = story_url(&base, &spec(BTreeMap::new(), false, Viewport::default())).unwrap();
+        assert_eq!(
+            plain.as_str(),
+            "http://127.0.0.1:4000/sb/iframe.html?id=forms-button--primary&viewMode=story"
+        );
         let globals = BTreeMap::from([
             ("locale".to_owned(), json!("fr-FR.UTF-8")),
             ("theme".to_owned(), json!("dark")),
         ]);
-        for globals in [BTreeMap::new(), globals] {
-            let url = story_url(&base, &spec(globals, false, Viewport::default())).unwrap();
-            assert_eq!(
-                url.as_str(),
-                "http://127.0.0.1:4000/sb/iframe.html?id=forms-button--primary&viewMode=story"
-            );
-        }
+        let with_globals = story_url(&base, &spec(globals, false, Viewport::default())).unwrap();
+        assert_eq!(
+            with_globals.as_str(),
+            "http://127.0.0.1:4000/sb/iframe.html"
+        );
     }
 
     #[test]
@@ -874,6 +929,26 @@ mod tests {
             assert!(area <= MAX_PIXELS, "{g:?}");
         }
 
+        let spoofed = Geometry::new(
+            &spec(
+                BTreeMap::new(),
+                false,
+                Viewport {
+                    width: 1200,
+                    height: 900,
+                    dpr_x100: 200,
+                },
+            ),
+            &measure(1200.0, 20_000.0, 0.1),
+        );
+        assert_eq!(
+            (
+                spoofed.css_height,
+                spoofed.device_height(),
+                spoofed.truncated
+            ),
+            (8192, 16_384, true)
+        );
         let cropped = Geometry::new(
             &spec(BTreeMap::new(), true, viewport),
             &measure(1200.0, 20_000.0, 1.0),

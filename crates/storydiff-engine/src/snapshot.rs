@@ -59,14 +59,6 @@ struct Capture {
     truncated: bool,
 }
 
-/// A hot capture that could not prove sameness, kept so a matching cold capture can reuse it.
-struct HotCompare {
-    pixels: PixelHash,
-    masked_pixels: PixelHash,
-    ignore_rects: Vec<Rect>,
-    outcome: Outcome,
-}
-
 enum Outcome {
     Same(MatchTier),
     Changed {
@@ -159,7 +151,7 @@ impl Ctx<'_> {
         row: &mut SnapshotResult,
     ) -> Result<Verdict, Fail> {
         let hybrid = self.defaults.nav == NavPolicy::Hybrid && !spec.capture.isolate;
-        let mut hot = None;
+        let mut hot_masked = None;
         if let Some(base) = row.baseline.filter(|_| hybrid) {
             match worker.shoot_hot(spec).await {
                 Ok(shot) => {
@@ -172,26 +164,19 @@ impl Ctx<'_> {
                             MatchTier::FileHash,
                         ));
                     }
-                    let capture = identify(shot, NavKind::Hot).await?;
-                    let outcome = self.compare(&capture, &base, spec, &row.key).await?;
-                    // A reused tab proves sameness only by an exact match; anything else,
-                    // a tolerated difference included, is confirmed cold.
-                    if let Outcome::Same(tier @ (MatchTier::FileHash | MatchTier::PixelHash)) =
-                        outcome
-                    {
-                        return Ok(unchanged(
-                            row,
-                            &capture.ignore_rects,
-                            capture.truncated,
-                            tier,
-                        ));
+                    // A reused tab proves sameness only by exact file or pixel hash; skip full
+                    // diffing here so a hot error or mismatch never blocks cold confirmation.
+                    if let Ok(capture) = identify(shot, NavKind::Hot).await {
+                        if capture.image.pixels == base.pixels {
+                            return Ok(unchanged(
+                                row,
+                                &capture.ignore_rects,
+                                capture.truncated,
+                                MatchTier::PixelHash,
+                            ));
+                        }
+                        hot_masked = Some(capture.masked_pixels);
                     }
-                    hot = Some(HotCompare {
-                        pixels: capture.image.pixels,
-                        masked_pixels: capture.masked_pixels,
-                        ignore_rects: normalized(capture.ignore_rects),
-                        outcome,
-                    });
                 }
                 Err(ShootError::Snapshot(err)) => {
                     tracing::debug!(key = %row.key, %err.message, "hot capture failed; confirming cold")
@@ -209,18 +194,8 @@ impl Ctx<'_> {
             row.head = Some(cold.image);
             return Ok(Verdict::New);
         };
-        row.hot_mismatch = hot
-            .as_ref()
-            .is_some_and(|hot| hot.masked_pixels != cold.masked_pixels);
-        let outcome = match hot {
-            Some(hot)
-                if hot.pixels == cold.image.pixels
-                    && hot.ignore_rects == normalized(cold.ignore_rects.clone()) =>
-            {
-                hot.outcome
-            }
-            _ => self.compare(&cold, &base, spec, &row.key).await?,
-        };
+        row.hot_mismatch = hot_masked.is_some_and(|masked| masked != cold.masked_pixels);
+        let outcome = self.compare(&cold, &base, spec, &row.key).await?;
         match outcome {
             Outcome::Same(tier) => Ok(unchanged(row, &cold.ignore_rects, cold.truncated, tier)),
             Outcome::Changed {

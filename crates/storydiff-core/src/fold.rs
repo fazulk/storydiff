@@ -523,6 +523,7 @@ mod tests {
                 index_version: 5,
                 story_count: 0,
                 story_list_hash: None,
+                known_story_list_hash: None,
             },
             env: EnvFingerprint {
                 os: "linux".into(),

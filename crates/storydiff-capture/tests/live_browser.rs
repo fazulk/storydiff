@@ -220,8 +220,13 @@ async fn captures_fake_storybook_hot_and_cold() {
         worker.shoot_hot(&hmr.specs[0]).await,
         Err(ShootError::Infra(CaptureInfraError::IndexInvalidated))
     ));
+    assert!(browser.is_index_invalidated());
     assert!(matches!(
         Worker::shoot_cold(&browser, &storybook.base_url, &hmr.specs[0], false).await,
+        Err(ShootError::Infra(CaptureInfraError::IndexInvalidated))
+    ));
+    assert!(matches!(
+        worker.shoot_hot(primary).await,
         Err(ShootError::Infra(CaptureInfraError::IndexInvalidated))
     ));
 }
