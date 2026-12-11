@@ -117,7 +117,7 @@ storydiff-cli ──► storydiff-server ──► storydiff-engine ──► { 
 - `crates/storydiff-capture`. Embedded static HTTP server, Storybook index discovery, Chrome/headless-shell discovery and launch, typed raw CDP client over `tokio-tungstenite`, embedded `agent.js`, and isolated worker tab pool.
 - `crates/storydiff-engine`. Library entrypoint orchestrating discovery, baseline resolution, bounded capture-to-rayon diff pipeline, hybrid cold confirmation, and store persistence.
 - `crates/storydiff-server`. Phase 2 review server: an axum JSON API over the store, an embedded zero-build visual diff UI (side by side, swipe, diff overlay, onion skin), and a static HTML report exporter. Every response folds decisions with `effective_decision` and `build_status`, and every review goes through `storydiff_engine::append_review`, so the store stays the only source of truth.
-- `crates/storydiff-cli`. Thin CLI wrapper (`run`, `diff`, `stories`, `review`, `show`, `build create`, `finalize`, `browser`, `fsck`, `bench`, `serve`, `report`) with JSON stdout, stderr logs, and stable exit codes.
+- `crates/storydiff-cli`. Thin CLI wrapper (`run`, `diff`, `stories`, `review`, `show`, `build create`, `finalize`, `browser`, `fsck`, `bench`, `serve`, `report`, `ci github`) with JSON stdout, stderr logs, and stable exit codes.
 
 ## 4. Fast pixel comparison engine
 
@@ -174,5 +174,8 @@ The build header pins what every shard must agree on:
 - `storydiff bench` — deterministic pixel diff benchmark on synthetic and real pairs.
 - `storydiff serve` — review UI and HTTP API on `127.0.0.1:7700` (`--host`, `--port`, `--read-only`, `--api-token` or `STORYDIFF_API_TOKEN`, `--reviewer`, `--open`). Review writes need the `X-Storydiff-Request: 1` header and a same-origin caller, and a loopback server refuses requests that name a non-loopback host.
 - `storydiff report [BUILD]` — write a self-contained, read-only HTML report (`--out`, default `storydiff-report`) that opens from `file://` and shows the CLI commands to approve it.
+- `storydiff ci github [BUILD]` — render the build as Markdown (`--summary-file` appends it to `$GITHUB_STEP_SUMMARY`), upsert one sticky PR comment marked `<!-- storydiff:pr-comment -->` (`--post-comment`), and create a completed check run (`--check-run`, `success` only for passed or accepted builds). It exits 0 whenever reporting succeeds, 3 on missing `--repo`, `--pr`, `--sha`, or token, and 4 when the GitHub API fails.
+
+On Linux, Chromium always gets `--disable-dev-shm-usage`. Inside Docker (`/.dockerenv`) or with `STORYDIFF_NO_SANDBOX=1`, it also gets `--no-sandbox` and `--disable-setuid-sandbox`.
 
 Exit codes: `0` passed or accepted, `1` changes pending or rejected, `2` one or more stories errored, `3` usage or configuration error, `4` infrastructure error.

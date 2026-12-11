@@ -180,7 +180,22 @@ fn parse_version_output(text: &str) -> Option<(String, String)> {
     Some((name, tokens[at].to_owned()))
 }
 
-fn launch_args(binary: &BrowserBinary, profile: &Path, extra: &[String]) -> Vec<String> {
+/// Chromium's sandbox rarely works inside containers.
+fn sandbox_disabled() -> bool {
+    env_disables_sandbox(std::env::var("STORYDIFF_NO_SANDBOX").ok().as_deref())
+        || (cfg!(target_os = "linux") && Path::new("/.dockerenv").exists())
+}
+
+fn env_disables_sandbox(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn launch_args(
+    binary: &BrowserBinary,
+    profile: &Path,
+    extra: &[String],
+    no_sandbox: bool,
+) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
     if !binary.is_headless_shell() {
         args.push("--headless=new".into());
@@ -204,6 +219,16 @@ fn launch_args(binary: &BrowserBinary, profile: &Path, extra: &[String]) -> Vec<
         ]
         .map(String::from),
     );
+    if cfg!(target_os = "linux") {
+        // Docker's default 64 MB /dev/shm crashes Chromium's renderer on large pages.
+        args.push("--disable-dev-shm-usage".into());
+    }
+    if no_sandbox {
+        args.push("--no-sandbox".into());
+        if cfg!(target_os = "linux") {
+            args.push("--disable-setuid-sandbox".into());
+        }
+    }
     args.push(format!("--user-data-dir={}", profile.display()));
     args.extend(extra.iter().cloned());
     args.push("about:blank".into());
@@ -246,7 +271,12 @@ impl Browser {
             .tempdir()?;
         let mut child = ChildGuard(
             Command::new(&binary.path)
-                .args(launch_args(&binary, profile.path(), &options.extra_args))
+                .args(launch_args(
+                    &binary,
+                    profile.path(),
+                    &options.extra_args,
+                    sandbox_disabled(),
+                ))
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
@@ -375,17 +405,51 @@ mod tests {
         };
         let profile = Path::new("/tmp/profile");
         for binary in [&shell, &old_shell] {
-            let args = launch_args(binary, profile, &[]);
+            let args = launch_args(binary, profile, &[], false);
             assert!(
                 !args.iter().any(|a| a.starts_with("--headless")),
                 "{args:?}"
             );
         }
-        let args = launch_args(&chrome, profile, &["--no-sandbox".into()]);
+        let args = launch_args(&chrome, profile, &["--lang=en-US".into()], false);
         assert_eq!(args[0], "--headless=new");
         assert!(args.contains(&"--user-data-dir=/tmp/profile".to_owned()));
-        assert!(args.contains(&"--no-sandbox".to_owned()));
+        assert!(args.contains(&"--lang=en-US".to_owned()));
         assert!(args.contains(&"--remote-debugging-port=0".to_owned()));
+    }
+
+    #[test]
+    fn sandbox_and_shm_flags_follow_platform_and_request() {
+        let chrome = BrowserBinary {
+            path: "/usr/bin/chromium".into(),
+            name: "Chromium".into(),
+            version: "1".into(),
+        };
+        let has = |args: &[String], flag: &str| args.iter().any(|a| a == flag);
+        let linux = cfg!(target_os = "linux");
+
+        let sandboxed = launch_args(&chrome, Path::new("/p"), &[], false);
+        assert!(!has(&sandboxed, "--no-sandbox"), "{sandboxed:?}");
+        assert!(
+            !has(&sandboxed, "--disable-setuid-sandbox"),
+            "{sandboxed:?}"
+        );
+        assert_eq!(has(&sandboxed, "--disable-dev-shm-usage"), linux);
+
+        let unsandboxed = launch_args(&chrome, Path::new("/p"), &[], true);
+        assert!(has(&unsandboxed, "--no-sandbox"), "{unsandboxed:?}");
+        assert_eq!(has(&unsandboxed, "--disable-setuid-sandbox"), linux);
+        assert_eq!(unsandboxed.last().map(String::as_str), Some("about:blank"));
+    }
+
+    #[test]
+    fn no_sandbox_env_accepts_one_or_true() {
+        for on in ["1", "true", "TRUE", "True"] {
+            assert!(env_disables_sandbox(Some(on)), "{on}");
+        }
+        for off in [None, Some(""), Some("0"), Some("false"), Some("yes")] {
+            assert!(!env_disables_sandbox(off), "{off:?}");
+        }
     }
 
     #[test]

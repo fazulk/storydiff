@@ -18,7 +18,7 @@ pub use fsck::FsckReport;
 pub use git::{GitHistory, LocalGit};
 pub use object_store::{FsObjectStore, ObjectStore, PutOutcome};
 pub use repository::{BaselineSelector, BaselineView, CachedDiff, LoadedBuild, Store};
-pub use s3::{S3Config, S3ObjectStore, S3Uri};
+pub use s3::{S3Config, S3ObjectStore, S3Uri, error_chain};
 
 /// Where a store lives: a local directory or `s3://bucket[/prefix]`.
 #[derive(Debug, Clone, PartialEq, Eq)]

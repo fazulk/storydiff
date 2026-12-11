@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use storydiff_core::{
     BlobId, Browser, BuildHeader, BuildId, BuildStatus, BuildSummary, Counts, EffectiveDecision,
-    EnvFingerprint, GitInfo, ReviewEvent, SnapshotResult, StorybookInfo, Verdict, compute_summary,
+    EnvFingerprint, GitInfo, ReviewEvent, SnapshotResult, StorybookInfo, Verdict,
     effective_decision,
 };
 use storydiff_store::LoadedBuild;
@@ -108,17 +108,10 @@ pub struct BuildListItem {
     pub complete: bool,
 }
 
-fn counts(build: &LoadedBuild) -> Counts {
-    build.summary.as_ref().map_or_else(
-        || compute_summary(&build.header, &build.shards, false, 0).counts,
-        |summary| summary.counts,
-    )
-}
-
 impl BuildDetail {
     /// `blob_url` maps a stored image to the URL the UI loads it from.
     pub fn new(build: LoadedBuild, blob_url: impl Fn(&BlobId) -> String) -> Self {
-        let counts = counts(&build);
+        let counts = build.summary_or_computed().counts;
         let LoadedBuild {
             header,
             rows,
@@ -165,7 +158,7 @@ impl From<&LoadedBuild> for BuildListItem {
             env: header.env.clone(),
             baseline: header.baseline,
             status: build.status,
-            counts: counts(build),
+            counts: build.summary_or_computed().counts,
             env_mismatch: build.summary.as_ref().is_some_and(|s| s.env_mismatch),
             duration_ms: build.summary.as_ref().map(|s| s.duration_ms),
             review_count: build.reviews.len(),

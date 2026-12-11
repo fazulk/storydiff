@@ -40,6 +40,20 @@ pub enum CapturePhase {
     Browser,
 }
 
+impl CapturePhase {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Navigate => "navigate",
+            Self::Render => "render",
+            Self::Play => "play",
+            Self::Settle => "settle",
+            Self::Screenshot => "screenshot",
+            Self::Timeout => "timeout",
+            Self::Browser => "browser",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureError {
     pub phase: CapturePhase,
@@ -149,6 +163,14 @@ pub struct SnapshotResult {
 mod tests {
     use super::*;
     use crate::id::Digest;
+
+    #[test]
+    fn phase_names_match_their_json() {
+        use CapturePhase::*;
+        for phase in [Navigate, Render, Play, Settle, Screenshot, Timeout, Browser] {
+            assert_eq!(serde_json::to_value(phase).unwrap(), phase.as_str());
+        }
+    }
 
     fn stats() -> DiffStats {
         DiffStats {

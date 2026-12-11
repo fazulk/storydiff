@@ -24,8 +24,10 @@ ulid.workspace = true
 url.workspace = true
 thiserror.workspace = true
 rayon.workspace = true
+reqwest.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
 tempfile.workspace = true
 
 [[bin]]

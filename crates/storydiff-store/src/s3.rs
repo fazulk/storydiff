@@ -343,7 +343,7 @@ fn is_transient(status: StatusCode) -> bool {
         || status == StatusCode::CONFLICT
 }
 
-fn error_chain(err: &reqwest::Error) -> String {
+pub fn error_chain(err: &reqwest::Error) -> String {
     let mut message = err.to_string();
     let mut source = err.source();
     while let Some(cause) = source {

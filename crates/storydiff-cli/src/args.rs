@@ -10,6 +10,8 @@ use storydiff_engine::{RunConfig, ShardSpec};
 use storydiff_store::{BaselineSelector, StoreLocation};
 use url::Url;
 
+use crate::github::Repo;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "storydiff",
@@ -52,6 +54,9 @@ pub enum Command {
     Serve(ServeArgs),
     /// Export a build as a self-contained static HTML report.
     Report(ReportArgs),
+    /// Report a build to a CI service.
+    #[command(subcommand)]
+    Ci(CiCommand),
 }
 
 /// Where the store lives. `s3://` stores sign requests with `AWS_ACCESS_KEY_ID`,
@@ -434,6 +439,71 @@ pub struct ReportArgs {
     pub out: PathBuf,
 }
 
+#[derive(Debug, Subcommand)]
+pub enum CiCommand {
+    /// Render a build as Markdown and post it as a sticky PR comment, a check run, or both.
+    ///
+    /// Exits 0 whenever reporting succeeds, whatever the build status.
+    Github(CiGithubArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct CiGithubArgs {
+    /// Build id, or `latest`.
+    #[arg(default_value = "latest", value_parser = parse_build_ref)]
+    pub build: BuildRef,
+    #[command(flatten)]
+    pub store: StoreArgs,
+    /// Link to the report artifact, a hosted `storydiff serve`, or the workflow run.
+    #[arg(long = "report-url")]
+    pub report_url: Option<Url>,
+    /// Append the Markdown to this file, such as `$GITHUB_STEP_SUMMARY`.
+    #[arg(long = "summary-file")]
+    pub summary_file: Option<PathBuf>,
+    /// Create or update the sticky storydiff comment on the pull request.
+    #[arg(long = "post-comment")]
+    pub post_comment: bool,
+    /// Create a completed check run on the commit.
+    #[arg(long = "check-run")]
+    pub check_run: bool,
+    #[arg(long = "check-name", default_value = "storydiff")]
+    pub check_name: String,
+    /// Repository as `owner/name`.
+    #[arg(long, env = "GITHUB_REPOSITORY")]
+    pub repo: Option<Repo>,
+    /// Pull request number [default: the one recorded on the build].
+    #[arg(long)]
+    pub pr: Option<u32>,
+    /// Commit the check run attaches to [default: the one recorded on the build].
+    #[arg(long, env = "GITHUB_SHA")]
+    pub sha: Option<String>,
+    #[arg(long, env = "GITHUB_TOKEN", hide_env_values = true)]
+    pub token: Option<Secret>,
+    #[arg(
+        long = "api-base",
+        env = "GITHUB_API_URL",
+        default_value = "https://api.github.com"
+    )]
+    pub api_base: Url,
+}
+
+#[derive(Clone)]
+pub struct Secret(pub String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(<redacted>)")
+    }
+}
+
+impl std::str::FromStr for Secret {
+    type Err = std::convert::Infallible;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(Self(s.to_owned()))
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum BuildRef {
     Latest,
@@ -545,6 +615,12 @@ mod tests {
         );
         assert!(parse_baseline("branch:").is_err());
         assert!(parse_baseline("build:nope").is_err());
+    }
+
+    #[test]
+    fn secrets_stay_out_of_debug_output() {
+        let token: Secret = "ghp_abc123".parse().unwrap();
+        assert!(!format!("{token:?}").contains("ghp_abc123"));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 mod args;
 mod bench;
+mod github;
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -20,10 +21,11 @@ use storydiff_store::{
 use tracing_subscriber::EnvFilter;
 
 use crate::args::{
-    BrowserCommand, BuildCommand, BuildCreateArgs, BuildRef, Cli, Command, DiffArgs, FinalizeArgs,
-    ReportArgs, ReviewArgs, ReviewDecision, RunArgs, ServeArgs, ShowArgs, StoreArgs, StoreTarget,
-    StoriesArgs,
+    BrowserCommand, BuildCommand, BuildCreateArgs, BuildRef, CiCommand, CiGithubArgs, Cli, Command,
+    DiffArgs, FinalizeArgs, ReportArgs, ReviewArgs, ReviewDecision, RunArgs, ServeArgs, ShowArgs,
+    StoreArgs, StoreTarget, StoriesArgs,
 };
+use crate::github::{GithubClient, GithubError, check_run_body, render_pr_markdown};
 
 struct Failure {
     code: ExitCode,
@@ -58,6 +60,12 @@ impl From<EngineError> for Failure {
 impl From<storydiff_store::StoreError> for Failure {
     fn from(err: storydiff_store::StoreError) -> Self {
         EngineError::from(err).into()
+    }
+}
+
+impl From<GithubError> for Failure {
+    fn from(err: GithubError) -> Self {
+        Self::infra(err.to_string())
     }
 }
 
@@ -118,6 +126,9 @@ async fn dispatch(command: Command) -> Outcome {
         Command::Bench(args) => bench::run(&args),
         Command::Serve(args) => serve_cmd(args).await,
         Command::Report(args) => report_cmd(args).await,
+        Command::Ci(CiCommand::Github(args)) => {
+            ci_github_cmd(args).await.map(|()| ExitCode::Passed)
+        }
     }
 }
 
@@ -200,18 +211,19 @@ fn verdict_label(verdict: &Verdict) -> String {
     }
 }
 
+fn row_flags(row: &SnapshotResult) -> impl Iterator<Item = &'static str> {
+    [
+        (row.hot_mismatch, "hot mismatch"),
+        (row.unstable, "unstable"),
+        (row.truncated, "truncated"),
+    ]
+    .into_iter()
+    .filter_map(|(on, name)| on.then_some(name))
+}
+
 fn print_rows<'a>(rows: impl IntoIterator<Item = &'a SnapshotResult>) {
     for row in rows {
-        let mut flags = String::new();
-        if row.hot_mismatch {
-            flags.push_str(" [hot mismatch]");
-        }
-        if row.unstable {
-            flags.push_str(" [unstable]");
-        }
-        if row.truncated {
-            flags.push_str(" [truncated]");
-        }
+        let flags: String = row_flags(row).map(|f| format!(" [{f}]")).collect();
         println!(
             "  {:<48} {}{flags}",
             row.key.to_string(),
@@ -575,4 +587,83 @@ async fn report_cmd(args: ReportArgs) -> Outcome {
         );
     }
     Ok(ExitCode::Passed)
+}
+
+async fn ci_github_cmd(args: CiGithubArgs) -> Result<(), Failure> {
+    let client = if args.post_comment || args.check_run {
+        let token = args
+            .token
+            .map(|t| t.0)
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| {
+                Failure::usage("--post-comment and --check-run need --token or GITHUB_TOKEN")
+            })?;
+        let repo = args.repo.ok_or_else(|| {
+            Failure::usage("--post-comment and --check-run need --repo or GITHUB_REPOSITORY")
+        })?;
+        Some(GithubClient::new(&args.api_base, repo, token)?)
+    } else {
+        None
+    };
+    let store = open_store(&args.store.target, false).await?;
+    let id = resolve_build(&store, args.build).await?;
+    let build = show_build(&store, &id).await?;
+    let pr = args
+        .post_comment
+        .then(|| {
+            args.pr.or(build.header.git.pr).ok_or_else(|| {
+                Failure::usage("--post-comment needs --pr or a build recorded with --pr")
+            })
+        })
+        .transpose()?;
+    let sha = args
+        .check_run
+        .then(|| {
+            args.sha
+                .filter(|s| !s.is_empty())
+                .or_else(|| build.header.git.commit.clone())
+                .ok_or_else(|| {
+                    Failure::usage(
+                        "--check-run needs --sha, GITHUB_SHA, or a build recorded with a commit",
+                    )
+                })
+        })
+        .transpose()?;
+
+    let report_url = args.report_url.as_ref().map(url::Url::as_str);
+    let markdown = render_pr_markdown(&build, report_url);
+    if let Some(path) = &args.summary_file {
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .and_then(|mut file| writeln!(file, "{markdown}"))
+            .map_err(|e| Failure::infra(format!("{}: {e}", path.display())))?;
+    }
+    if !args.store.json {
+        print!("{markdown}");
+    }
+
+    let mut comment_id = None;
+    let mut check_run_id = None;
+    if let Some(client) = &client {
+        if let Some(pr) = pr {
+            comment_id = Some(client.upsert_pr_comment(pr, &markdown).await?);
+        }
+        if let Some(sha) = &sha {
+            let body = check_run_body(&args.check_name, sha, &build, &markdown, report_url);
+            check_run_id = Some(client.create_check_run(&body).await?);
+        }
+    }
+    if args.store.json {
+        print_json(&json!({
+            "build": build.header.id,
+            "status": build.status,
+            "markdown": markdown,
+            "comment_id": comment_id,
+            "check_run_id": check_run_id,
+        }));
+    }
+    Ok(())
 }

@@ -1,30 +1,16 @@
+mod common;
+
 use std::path::Path;
+
+use common::{json, storydiff};
 use std::process::{Command, Output};
 
 use serde_json::Value;
 use storydiff_core::{
-    AcceptPolicy, Browser, BuildHeader, BuildId, DiffOptions, EnvFingerprint, GitInfo,
-    SCHEMA_VERSION, ShardResult, SnapshotResult, StorybookInfo, Verdict,
+    BuildId, DiffOptions, GitInfo, SCHEMA_VERSION, ShardResult, SnapshotResult, Verdict,
 };
 use storydiff_image::{PngLevel, RgbaImage, compare_pair_png, encode_png};
 use storydiff_store::Store;
-
-fn storydiff(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_storydiff"))
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .unwrap()
-}
-
-fn json(out: &Output) -> Value {
-    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
-        panic!(
-            "non-JSON stdout ({e}): {}",
-            String::from_utf8_lossy(&out.stdout)
-        )
-    })
-}
 
 fn write_png(path: &Path, img: &RgbaImage) {
     std::fs::write(path, encode_png(img, PngLevel::Fast).unwrap()).unwrap();
@@ -176,32 +162,7 @@ fn store_with_changed_build(store_dir: &Path) -> BuildId {
             store.put_blob(png.into()).await.unwrap();
         }
         store
-            .create_build(&BuildHeader {
-                schema: SCHEMA_VERSION,
-                id,
-                created_at: chrono::Utc::now(),
-                git: GitInfo::default(),
-                storybook: StorybookInfo {
-                    source: "./storybook-static".into(),
-                    index_version: 5,
-                    story_count: 1,
-                    story_list_hash: None,
-                    known_story_list_hash: None,
-                },
-                env: EnvFingerprint {
-                    os: "linux".into(),
-                    arch: "x86_64".into(),
-                    browser: Browser::Chromium,
-                    browser_version: "159.0".into(),
-                    storydiff_version: "0.1.0".into(),
-                },
-                baseline: None,
-                baseline_reviews: None,
-                shard_count: 1,
-                diff: DiffOptions::default(),
-                accept_policy: AcceptPolicy::default(),
-                filter: Default::default(),
-            })
+            .create_build(&common::header(id, GitInfo::default(), None, 1, 1))
             .await
             .unwrap();
         let row = SnapshotResult {

@@ -119,6 +119,15 @@ pub struct LoadedBuild {
     pub status: BuildStatus,
 }
 
+impl LoadedBuild {
+    /// The finalized summary, or counts over the shards present so far.
+    pub fn summary_or_computed(&self) -> BuildSummary {
+        self.summary
+            .clone()
+            .unwrap_or_else(|| compute_summary(&self.header, &self.shards, false, 0))
+    }
+}
+
 /// The storydiff repository over any create-only backend.
 ///
 /// A build is complete once its `summary.json` exists, which `finalize` writes only when no
