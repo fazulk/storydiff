@@ -148,7 +148,7 @@ fn scan(base: &RgbaImage, head: &RgbaImage, ignore_rects: &[Rect], opts: &DiffOp
     let (width, height) = check_canvas(base, head).expect("diff canvas exceeds MAX_PIXELS");
     let (overlap_w, overlap_h) = (base.width.min(head.width), base.height.min(head.height));
     let total_pixels = u64::from(width) * u64::from(height);
-    let ignore = IgnoreRows::compile(ignore_rects, width, height);
+    let ignore = IgnoreRows::compile(ignore_rects, overlap_w, overlap_h);
     let limit = delta_limit(opts.threshold);
     let mut tally = Tally {
         mask: DiffMask {
@@ -199,9 +199,9 @@ fn scan(base: &RgbaImage, head: &RgbaImage, ignore_rects: &[Rect], opts: &DiffOp
         } else {
             0
         };
-        for segment in uncovered(spans, overflow_from, width) {
-            tally.overflow_pixels += u64::from(segment.end - segment.start);
-            tally.classify(y, segment, MASK_OVERFLOW);
+        if overflow_from < width {
+            tally.overflow_pixels += u64::from(width - overflow_from);
+            tally.classify(y, overflow_from..width, MASK_OVERFLOW);
         }
     }
 
@@ -239,7 +239,8 @@ fn scan(base: &RgbaImage, head: &RgbaImage, ignore_rects: &[Rect], opts: &DiffOp
 ///
 /// Pixel classes are disjoint: `diff_pixels`, `aa_pixels`, and `sub_threshold_pixels` cover the
 /// overlap, `overflow_pixels` covers canvas outside either image, and `ignored_pixels` covers
-/// every canvas pixel inside an ignore rect. `diff_ratio` is `(diff + overflow) / total` and
+/// every overlap pixel inside an ignore rect. Ignore rects never hide overflow, so a resize always
+/// shows. `diff_ratio` is `(diff + overflow) / total` and
 /// `max_delta` is the largest YIQ delta on the threshold scale, `sqrt(delta / MAX_YIQ_DELTA)`.
 /// A mask and overlay are rendered only when `render_artifacts` and `diff_pixels > 0` or the
 /// size changed.

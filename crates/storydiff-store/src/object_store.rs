@@ -45,6 +45,10 @@ fn validate_key(key: &str) -> Result<(), StoreError> {
 
 /// A local directory store. Writes stage in `<root>/.tmp` and appear by hard link, so a
 /// crash leaves at most an orphan temp file and never a partial object.
+///
+/// The root may itself be a symlink, but nothing below it may be: every operation refuses a
+/// symlinked directory or object with `PermissionDenied`, so a planted link cannot point reads
+/// or writes outside the store.
 #[derive(Debug, Clone)]
 pub struct FsObjectStore {
     root: PathBuf,
@@ -57,11 +61,6 @@ impl FsObjectStore {
 
     pub fn root(&self) -> &Path {
         &self.root
-    }
-
-    pub fn path(&self, key: &str) -> Result<PathBuf, StoreError> {
-        validate_key(key)?;
-        Ok(self.root.join(key))
     }
 
     async fn blocking<T: Send + 'static>(
@@ -81,24 +80,35 @@ impl FsObjectStore {
 #[async_trait]
 impl ObjectStore for FsObjectStore {
     async fn get(&self, key: &str) -> Result<Option<Bytes>, StoreError> {
-        let path = self.path(key)?;
-        Self::blocking(key, move || match fs::read(path) {
-            Ok(bytes) => Ok(Some(Bytes::from(bytes))),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
+        validate_key(key)?;
+        let (root, rel) = (self.root.clone(), key.to_owned());
+        Self::blocking(key, move || {
+            let Some(path) = read_path(&root, &rel)? else {
+                return Ok(None);
+            };
+            match fs::read(path) {
+                Ok(bytes) => Ok(Some(Bytes::from(bytes))),
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            }
         })
         .await
     }
 
     async fn put_new(&self, key: &str, bytes: Bytes) -> Result<PutOutcome, StoreError> {
-        let dest = self.path(key)?;
-        let tmp_dir = self.root.join(TMP_DIR);
-        Self::blocking(key, move || put_new_blocking(&tmp_dir, &dest, &bytes)).await
+        validate_key(key)?;
+        let (root, rel) = (self.root.clone(), key.to_owned());
+        Self::blocking(key, move || put_new_blocking(&root, &rel, &bytes)).await
     }
 
     async fn exists(&self, key: &str) -> Result<bool, StoreError> {
-        let path = self.path(key)?;
-        Self::blocking(key, move || path.try_exists()).await
+        validate_key(key)?;
+        let (root, rel) = (self.root.clone(), key.to_owned());
+        Self::blocking(key, move || match read_path(&root, &rel)? {
+            Some(path) => path.try_exists(),
+            None => Ok(false),
+        })
+        .await
     }
 
     async fn list(&self, prefix: &str) -> Result<Vec<String>, StoreError> {
@@ -112,13 +122,99 @@ impl ObjectStore for FsObjectStore {
     }
 }
 
-fn put_new_blocking(tmp_dir: &Path, dest: &Path, bytes: &[u8]) -> io::Result<PutOutcome> {
-    fs::create_dir_all(tmp_dir)?;
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
+fn symlink_refused(path: &Path) -> io::Error {
+    io::Error::new(
+        ErrorKind::PermissionDenied,
+        format!("refusing symlink inside the store at {}", path.display()),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Walk {
+    Read,
+    Create,
+}
+
+/// Whether `path` is a real directory, creating it when missing under `Walk::Create`. A symlink
+/// is an error either way, and so is a non-directory under `Walk::Create`.
+fn real_dir(path: &Path, walk: Walk) -> io::Result<bool> {
+    loop {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => return Err(symlink_refused(path)),
+            Ok(meta) if meta.is_dir() => return Ok(true),
+            Ok(_) if walk == Walk::Read => return Ok(false),
+            Ok(_) => {
+                return Err(io::Error::new(
+                    ErrorKind::NotADirectory,
+                    format!("{} is not a directory", path.display()),
+                ));
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound && walk == Walk::Read => return Ok(false),
+            Err(e) if e.kind() == ErrorKind::NotFound => match fs::create_dir(path) {
+                Ok(()) => return Ok(true),
+                // Lost a race with another writer; inspect what it made.
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            },
+            Err(e) => return Err(e),
+        }
     }
+}
+
+/// The canonical store root, created first under `Walk::Create`.
+fn canonical_root(root: &Path, walk: Walk) -> io::Result<Option<PathBuf>> {
+    if walk == Walk::Create {
+        fs::create_dir_all(root)?;
+    }
+    match fs::canonicalize(root) {
+        Ok(path) => Ok(Some(path)),
+        Err(e) if e.kind() == ErrorKind::NotFound && walk == Walk::Read => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Resolves a validated key below the canonical `root` through real directories only, rejecting
+/// a symlinked final component. `None` means a directory on the way is missing (`Walk::Read`).
+fn contained(root: &Path, key: &str, walk: Walk) -> io::Result<Option<PathBuf>> {
+    let mut path = root.to_path_buf();
+    let mut segments = key.split('/').peekable();
+    while let Some(segment) = segments.next() {
+        path.push(segment);
+        if segments.peek().is_none() {
+            break;
+        }
+        if !real_dir(&path, walk)? {
+            return Ok(None);
+        }
+    }
+    if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(symlink_refused(&path));
+    }
+    let parent = path.parent().map(fs::canonicalize).transpose()?;
+    if !parent.is_some_and(|p| p.starts_with(root)) {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!("{} resolves outside the store", path.display()),
+        ));
+    }
+    Ok(Some(path))
+}
+
+/// The object path for `key` below the canonical store root, or `None` when absent.
+fn read_path(root: &Path, key: &str) -> io::Result<Option<PathBuf>> {
+    match canonical_root(root, Walk::Read)? {
+        Some(root) => contained(&root, key, Walk::Read),
+        None => Ok(None),
+    }
+}
+
+fn put_new_blocking(root: &Path, key: &str, bytes: &[u8]) -> io::Result<PutOutcome> {
+    let root = canonical_root(root, Walk::Create)?.expect("Walk::Create makes the root");
+    let tmp_dir = root.join(TMP_DIR);
+    real_dir(&tmp_dir, Walk::Create)?;
+    let dest = contained(&root, key, Walk::Create)?.expect("Walk::Create makes every directory");
     let tmp = tmp_dir.join(format!("{}.tmp", Ulid::new()));
-    let linked = write_synced(&tmp, bytes).and_then(|()| fs::hard_link(&tmp, dest));
+    let linked = write_synced(&tmp, bytes).and_then(|()| fs::hard_link(&tmp, &dest));
     // A leftover temp file is harmless: it is never listed and never linked again.
     let _ = fs::remove_file(&tmp);
     match linked {
@@ -128,7 +224,12 @@ fn put_new_blocking(tmp_dir: &Path, dest: &Path, bytes: &[u8]) -> io::Result<Put
             }
             Ok(PutOutcome::Created)
         }
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(PutOutcome::AlreadyExists),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            if fs::symlink_metadata(&dest)?.file_type().is_symlink() {
+                return Err(symlink_refused(&dest));
+            }
+            Ok(PutOutcome::AlreadyExists)
+        }
         Err(e) => Err(e),
     }
 }
@@ -140,17 +241,21 @@ fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 fn list_blocking(root: &Path, prefix: String) -> io::Result<Vec<String>> {
+    let base = if prefix.is_empty() {
+        canonical_root(root, Walk::Read)?
+    } else {
+        read_path(root, &prefix)?
+    };
+    let Some(base) = base else {
+        return Ok(Vec::new());
+    };
+    if !real_dir(&base, Walk::Read)? {
+        return Ok(Vec::new());
+    }
     let mut keys = Vec::new();
-    let mut pending = vec![prefix];
-    while let Some(dir_key) = pending.pop() {
-        let entries = match fs::read_dir(root.join(&dir_key)) {
-            Ok(entries) => entries,
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-                continue;
-            }
-            Err(e) => return Err(e),
-        };
-        for entry in entries {
+    let mut pending = vec![(base, prefix)];
+    while let Some((dir, dir_key)) = pending.pop() {
+        for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
@@ -163,8 +268,11 @@ fn list_blocking(root: &Path, prefix: String) -> io::Result<Vec<String>> {
             if key == TMP_DIR {
                 continue;
             }
-            if entry.file_type()?.is_dir() {
-                pending.push(key);
+            let file_type = entry.file_type()?;
+            if file_type.is_symlink() {
+                return Err(symlink_refused(&entry.path()));
+            } else if file_type.is_dir() {
+                pending.push((entry.path(), key));
             } else {
                 keys.push(key);
             }
@@ -250,6 +358,70 @@ mod tests {
             Err(StoreError::InvalidKey(_))
         ));
         assert!(!dir.path().join("escape").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refuses_symlinks_inside_the_root() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(outside.join("x")).unwrap();
+        fs::write(outside.join("secret"), b"secret").unwrap();
+        fs::write(outside.join("x/1"), b"secret").unwrap();
+        let root = dir.path().join("root");
+        let store = FsObjectStore::new(&root);
+        store
+            .put_new("ok", Bytes::from_static(b"ok"))
+            .await
+            .unwrap();
+        symlink(&outside, root.join("blobs")).unwrap();
+        symlink(outside.join("secret"), root.join("leak")).unwrap();
+
+        fn refused<T>(r: Result<T, StoreError>) -> bool {
+            matches!(r, Err(StoreError::Io { source, .. }) if source.kind() == ErrorKind::PermissionDenied)
+        }
+        for key in ["blobs/secret", "blobs/x/1", "leak"] {
+            assert!(refused(store.get(key).await), "get {key}");
+            assert!(refused(store.exists(key).await), "exists {key}");
+            assert!(
+                refused(store.put_new(key, Bytes::from_static(b"w")).await),
+                "put_new {key}"
+            );
+        }
+        assert!(refused(
+            store.put_new("blobs/new", Bytes::from_static(b"w")).await
+        ));
+        assert!(!outside.join("new").exists());
+        assert!(refused(store.list("blobs").await));
+        assert!(refused(store.list("").await));
+        assert_eq!(fs::read(outside.join("secret")).unwrap(), b"secret");
+
+        fs::remove_file(root.join("blobs")).unwrap();
+        fs::remove_file(root.join("leak")).unwrap();
+        fs::remove_dir(root.join(TMP_DIR)).unwrap();
+        symlink(&outside, root.join(TMP_DIR)).unwrap();
+        assert!(refused(
+            store.put_new("fresh", Bytes::from_static(b"w")).await
+        ));
+        assert_eq!(store.get("ok").await.unwrap().unwrap(), "ok");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symlinked_root_is_followed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("real")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("real"), dir.path().join("link")).unwrap();
+        let store = FsObjectStore::new(dir.path().join("link"));
+        store
+            .put_new("a/b", Bytes::from_static(b"x"))
+            .await
+            .unwrap();
+        assert_eq!(store.get("a/b").await.unwrap().unwrap(), "x");
+        assert_eq!(store.list("").await.unwrap(), ["a/b"]);
+        assert!(dir.path().join("real/a/b").exists());
     }
 
     #[tokio::test]

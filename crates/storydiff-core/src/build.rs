@@ -2,9 +2,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::config::DiffOptions;
-use crate::id::{Browser, BuildId};
+use crate::id::{Browser, BuildId, Digest, EventId};
 use crate::result::SnapshotResult;
-use crate::storybook::FilterConfig;
+use crate::storybook::{FilterConfig, StoryEntry};
 
 /// `store.json` at the store root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +35,21 @@ pub struct StorybookInfo {
     pub source: String,
     pub index_version: u32,
     pub story_count: u32,
+    /// [`story_list_hash`] of the stories the build covers; every shard must see the same list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub story_list_hash: Option<Digest>,
+}
+
+/// Order-sensitive hash of story ids, so shards can prove they sliced the same list.
+pub fn story_list_hash(entries: &[StoryEntry]) -> Digest {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"sdstories1");
+    for entry in entries {
+        let id = entry.id.as_str();
+        hasher.update(&(id.len() as u64).to_le_bytes());
+        hasher.update(id.as_bytes());
+    }
+    Digest::from_bytes(*hasher.finalize().as_bytes())
 }
 
 /// Which review-requiring verdicts count as accepted without a review event.
@@ -66,6 +81,9 @@ pub struct BuildHeader {
     pub storybook: StorybookInfo,
     pub env: EnvFingerprint,
     pub baseline: Option<BuildId>,
+    /// The baseline build's review events, sorted, that every shard folds into its baseline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_reviews: Option<Vec<EventId>>,
     pub shard_count: u32,
     pub diff: DiffOptions,
     pub accept_policy: AcceptPolicy,
@@ -135,6 +153,7 @@ mod tests {
                 source: "./storybook-static".into(),
                 index_version: 5,
                 story_count: 3,
+                story_list_hash: Some(Digest::from_bytes([4; 32])),
             },
             env: EnvFingerprint {
                 os: "macos".into(),
@@ -143,7 +162,8 @@ mod tests {
                 browser_version: "159.0".into(),
                 storydiff_version: "0.1.0".into(),
             },
-            baseline: None,
+            baseline: Some(BuildId(Ulid::from_parts(1, 0))),
+            baseline_reviews: Some(vec![EventId(Ulid::from_parts(2, 0))]),
             shard_count: 2,
             diff: DiffOptions::default(),
             accept_policy: AcceptPolicy::default(),
@@ -155,6 +175,18 @@ mod tests {
         let json = serde_json::to_value(&header).unwrap();
         assert_eq!(json["schema"], 1);
         assert_eq!(serde_json::from_value::<BuildHeader>(json).unwrap(), header);
+        let legacy = BuildHeader {
+            baseline_reviews: None,
+            storybook: StorybookInfo {
+                story_list_hash: None,
+                ..header.storybook.clone()
+            },
+            ..header.clone()
+        };
+        let json = serde_json::to_value(&legacy).unwrap();
+        assert!(json.get("baseline_reviews").is_none());
+        assert!(json["storybook"].get("story_list_hash").is_none());
+        assert_eq!(serde_json::from_value::<BuildHeader>(json).unwrap(), legacy);
         let meta = StoreMeta {
             schema: 1,
             format: 1,
@@ -163,5 +195,27 @@ mod tests {
             serde_json::to_value(&meta).unwrap(),
             serde_json::json!({"schema": 1, "format": 1})
         );
+    }
+
+    fn entries(ids: &[&str]) -> Vec<StoryEntry> {
+        ids.iter()
+            .map(|id| StoryEntry {
+                id: id.parse().unwrap(),
+                title: "T".into(),
+                name: "N".into(),
+                import_path: "./t.stories.ts".into(),
+                tags: Vec::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn story_list_hash_tracks_ids_and_order() {
+        let hash = |ids: &[&str]| story_list_hash(&entries(ids));
+        assert_eq!(hash(&["a--b", "c--d"]), hash(&["a--b", "c--d"]));
+        assert_ne!(hash(&["a--b", "c--d"]), hash(&["c--d", "a--b"]));
+        assert_ne!(hash(&["a--b"]), hash(&["a--b", "c--d"]));
+        assert_ne!(hash(&["ab", "c"]), hash(&["a", "bc"]));
+        assert_ne!(hash(&[]), hash(&["x"]));
     }
 }

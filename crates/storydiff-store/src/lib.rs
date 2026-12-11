@@ -8,7 +8,7 @@ mod repository;
 
 use std::io;
 
-use storydiff_core::BuildId;
+use storydiff_core::{BuildId, SnapshotKey};
 use thiserror::Error;
 
 pub use fsck::FsckReport;
@@ -46,6 +46,14 @@ pub enum StoreError {
     BuildNotFound(BuildId),
     #[error("build {0} is not complete")]
     IncompleteBuild(BuildId),
+    #[error(
+        "build {build} captured these keys in more than one shard: {}",
+        .keys.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+    )]
+    DuplicateKeys {
+        build: BuildId,
+        keys: Vec<SnapshotKey>,
+    },
     #[error("shard {index}-of-{count} does not fit build {build}")]
     InvalidShard {
         build: BuildId,

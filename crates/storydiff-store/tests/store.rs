@@ -5,9 +5,9 @@ use bytes::Bytes;
 use chrono::DateTime;
 use storydiff_core::{
     AcceptPolicy, BlobId, Browser, BuildHeader, BuildId, BuildStatus, Decision, DiffOptions,
-    DiffRecord, DiffStats, Digest, EnvFingerprint, EventId, GitInfo, ImageRef, PixelHash,
-    ReviewEvent, ReviewScope, ReviewTarget, Reviewer, ReviewerKind, SCHEMA_VERSION, ShardResult,
-    SnapshotKey, SnapshotResult, StorybookInfo, Verdict,
+    DiffRecord, DiffStats, Digest, EnvFingerprint, EventId, GitInfo, ImageRef, MatchTier,
+    PixelHash, Rect, ReviewEvent, ReviewScope, ReviewTarget, Reviewer, ReviewerKind,
+    SCHEMA_VERSION, ShardResult, SkipReason, SnapshotKey, SnapshotResult, StorybookInfo, Verdict,
 };
 use storydiff_store::{BaselineSelector, GitHistory, Store, StoreError};
 use ulid::Ulid;
@@ -30,6 +30,7 @@ fn header(id: BuildId, commit: &str, shard_count: u32) -> BuildHeader {
             source: "./storybook-static".into(),
             index_version: 5,
             story_count: 3,
+            story_list_hash: None,
         },
         env: EnvFingerprint {
             os: "macos".into(),
@@ -39,6 +40,7 @@ fn header(id: BuildId, commit: &str, shard_count: u32) -> BuildHeader {
             storydiff_version: "0.1.0".into(),
         },
         baseline: None,
+        baseline_reviews: None,
         shard_count,
         diff: DiffOptions::default(),
         accept_policy: AcceptPolicy {
@@ -100,6 +102,7 @@ fn row(
         baseline,
         head,
         ignore_rects: Vec::new(),
+        baseline_ignore_rects: Vec::new(),
         hot_mismatch: false,
         unstable: false,
         truncated: false,
@@ -567,6 +570,179 @@ async fn fsck_flags_missing_blobs_and_corrupt_documents() {
         "{errors}"
     );
     assert!(errors.contains("corrupt object"), "{errors}");
+}
+
+#[tokio::test]
+async fn finalize_rejects_a_key_captured_by_two_shards() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open_fs(dir.path()).await.unwrap();
+    let id = build_id(1);
+    let img = image(&store, "a").await;
+    store.create_build(&header(id, "c1", 2)).await.unwrap();
+    for index in 0..2 {
+        let rows = vec![
+            row("dup", Verdict::New, None, Some(img)),
+            row(&format!("own{index}"), Verdict::New, None, Some(img)),
+        ];
+        store.write_shard(&shard(id, index, 2, rows)).await.unwrap();
+    }
+    match store.finalize(&id, false, 0).await {
+        Err(StoreError::DuplicateKeys { build, keys }) => {
+            assert_eq!((build, keys), (id, vec![key("dup")]));
+        }
+        other => panic!("expected DuplicateKeys, got {other:?}"),
+    }
+    assert!(
+        !store
+            .backend()
+            .exists(&format!("builds/{id}/summary.json"))
+            .await
+            .unwrap()
+    );
+    let errors = store.fsck().await.unwrap().errors.join("\n");
+    assert!(
+        errors.contains(&format!("{} appears in more than one row", key("dup"))),
+        "{errors}"
+    );
+}
+
+#[tokio::test]
+async fn pinned_baseline_ignores_reviews_that_arrive_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open_fs(dir.path()).await.unwrap();
+    let b1 = build_id(1);
+    let [a1, b1img, _] = first_build(&store, b1, "c1").await;
+    let b2 = build_id(2);
+    let (a2, b2img) = (image(&store, "a2").await, image(&store, "b2").await);
+    store.create_build(&header(b2, "c2", 1)).await.unwrap();
+    let rows = vec![
+        row("a", Verdict::Changed(stats(None)), Some(a1), Some(a2)),
+        row("b", Verdict::Changed(stats(None)), Some(b1img), Some(b2img)),
+    ];
+    store
+        .write_shard(&shard(b2, 0, 1, rows.clone()))
+        .await
+        .unwrap();
+    store.finalize(&b2, false, 0).await.unwrap();
+    let early = review(1, b2, Decision::Accept, &rows[0]);
+    store.append_review(&early).await.unwrap();
+
+    let at_start = store
+        .resolve_baseline(&BaselineSelector::Build(b2), None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(at_start.review_ids, [early.id]);
+    let late = review(2, b2, Decision::Accept, &rows[1]);
+    store.append_review(&late).await.unwrap();
+
+    let pinned = store
+        .resolve_baseline_pinned(&b2, &at_start.review_ids)
+        .await
+        .unwrap();
+    assert_eq!(
+        pinned, at_start,
+        "a later review does not move a pinned baseline"
+    );
+    assert_eq!(pinned.images[&key("b")], b1img);
+    let latest = store
+        .resolve_baseline(&BaselineSelector::Build(b2), None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(latest.review_ids, [early.id, late.id]);
+    assert_eq!(latest.images[&key("b")], b2img);
+    assert_eq!(
+        store
+            .resolve_baseline_pinned(&b2, &[])
+            .await
+            .unwrap()
+            .images,
+        images(&[("a", a1), ("b", b1img)])
+    );
+}
+
+#[tokio::test]
+async fn baseline_rects_travel_with_the_image_they_were_captured_with() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open_fs(dir.path()).await.unwrap();
+    let rect = |x| Rect {
+        x,
+        y: 0,
+        width: 4,
+        height: 4,
+    };
+    let (old, fresh) = (image(&store, "old").await, image(&store, "fresh").await);
+    let id = build_id(1);
+    store.create_build(&header(id, "c1", 1)).await.unwrap();
+    let carried = |story: &str, verdict: Verdict, head: Option<ImageRef>| SnapshotResult {
+        ignore_rects: vec![rect(1)],
+        baseline_ignore_rects: vec![rect(2)],
+        ..row(story, verdict, Some(old), head)
+    };
+    let rows = vec![
+        carried(
+            "skipped",
+            Verdict::Skipped {
+                reason: SkipReason::Filtered,
+            },
+            None,
+        ),
+        carried(
+            "tolerated",
+            Verdict::Unchanged {
+                tier: MatchTier::WithinTolerance,
+            },
+            Some(old),
+        ),
+        carried(
+            "exact",
+            Verdict::Unchanged {
+                tier: MatchTier::PixelHash,
+            },
+            Some(old),
+        ),
+        carried("pending", Verdict::Changed(stats(None)), Some(fresh)),
+        carried("accepted", Verdict::Changed(stats(None)), Some(fresh)),
+        row(
+            "bare",
+            Verdict::Changed(stats(None)),
+            Some(old),
+            Some(fresh),
+        ),
+    ];
+    store
+        .write_shard(&shard(id, 0, 1, rows.clone()))
+        .await
+        .unwrap();
+    store.finalize(&id, false, 0).await.unwrap();
+    store
+        .append_review(&review(1, id, Decision::Accept, &rows[4]))
+        .await
+        .unwrap();
+
+    let view = store
+        .resolve_baseline(&BaselineSelector::Build(id), None)
+        .await
+        .unwrap()
+        .unwrap();
+    let rects: Vec<(String, Vec<Rect>)> = view
+        .ignore_rects
+        .iter()
+        .map(|(k, r)| (k.story_id.to_string(), r.clone()))
+        .collect();
+    assert_eq!(
+        rects,
+        [
+            ("accepted".to_owned(), vec![rect(1)]),
+            ("exact".to_owned(), vec![rect(1)]),
+            ("pending".to_owned(), vec![rect(2)]),
+            ("skipped".to_owned(), vec![rect(2)]),
+            ("tolerated".to_owned(), vec![rect(2)]),
+        ]
+    );
+    assert_eq!(view.images[&key("accepted")], fresh);
+    assert_eq!(view.images[&key("tolerated")], old);
 }
 
 #[tokio::test]

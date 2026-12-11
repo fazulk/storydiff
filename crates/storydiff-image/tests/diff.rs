@@ -166,6 +166,31 @@ fn ignore_rects_merge_and_clip_to_the_canvas() {
 }
 
 #[test]
+fn ignore_rects_never_hide_resize_overflow() {
+    let base = image(20, 20, |_, _| WHITE);
+    let head = image(20, 22, |_, _| WHITE);
+    let out = diff_rgba(&base, &head, &[rect(0, 15, 20, 10)], &opts(), true);
+    let s = &out.stats;
+    assert_eq!(
+        (s.diff_pixels, s.ignored_pixels, s.overflow_pixels),
+        (0, 20 * 5, 20 * 2)
+    );
+    assert_eq!(s.bbox, Some(rect(0, 20, 20, 2)));
+    assert_eq!(s.regions, vec![rect(0, 20, 20, 2)]);
+    assert!(!opts().tolerates(s));
+    let mask = out.mask.unwrap();
+    assert_eq!(mask.data[21 * 20 + 3], MASK_OVERFLOW);
+    let overlay = out.overlay.unwrap();
+    assert_eq!(overlay.pixel(3, 21), [0x29, 0x79, 0xFF, 0xFF]);
+    assert_eq!(overlay.pixel(3, 17), [0xB0, 0xB0, 0xB0, 0xFF]);
+
+    let narrower = image(10, 20, |_, _| WHITE);
+    let s = diff_rgba(&base, &narrower, &[rect(5, 0, 15, 20)], &opts(), false).stats;
+    assert_eq!((s.ignored_pixels, s.overflow_pixels), (5 * 20, 10 * 20));
+    assert_eq!(s.bbox, Some(rect(10, 0, 10, 20)));
+}
+
+#[test]
 fn aa_pixels_show_in_mask_and_overlay_when_something_else_changed() {
     let base = diagonal(WHITE);
     let mut head = diagonal(GRAY);

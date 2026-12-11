@@ -49,7 +49,8 @@ pub(crate) fn pixel_at(rgba: &[u8], i: usize) -> [u8; 4] {
     [p[0], p[1], p[2], p[3]]
 }
 
-pub(crate) fn checked_pixels(width: u32, height: u32) -> Result<usize, ImageError> {
+/// The pixel count of a `width x height` image, or `ZeroSize`/`TooLarge` past `MAX_PIXELS`.
+pub fn checked_pixels(width: u32, height: u32) -> Result<usize, ImageError> {
     if width == 0 || height == 0 {
         return Err(ImageError::ZeroSize { width, height });
     }

@@ -14,7 +14,7 @@ mod yiq;
 pub use aa::{has_many_siblings, is_antialiased};
 pub use codec::{
     DiffMask, ImageError, MASK_AA, MASK_CHANGED, MASK_OVERFLOW, MASK_SAME, MAX_PIXELS, PngLevel,
-    RgbaImage, decode_png, decode_png_reuse, encode_indexed_mask, encode_png,
+    RgbaImage, checked_pixels, decode_png, decode_png_reuse, encode_indexed_mask, encode_png,
 };
 pub use diff::{
     Comparison, DiffOutput, PairComparison, check_canvas, compare_pair_png, compare_png, diff_rgba,

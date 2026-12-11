@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use storydiff_core::{
     BuildHeader, BuildId, BuildSummary, DiffRecord, ReviewEvent, ShardResult, StoreMeta, Verdict,
-    compute_summary,
+    compute_summary, duplicate_snapshot_keys,
 };
 
 use crate::StoreError;
@@ -138,6 +138,15 @@ impl Store {
                         header.shard_count
                     ));
                 }
+            }
+            for dup in duplicate_snapshot_keys(
+                files
+                    .shards
+                    .iter()
+                    .filter(|(_, s)| s.count == header.shard_count)
+                    .flat_map(|(_, s)| &s.rows),
+            ) {
+                errors.push(format!("builds/{id}: {dup} appears in more than one row"));
             }
             if files.finalized {
                 let shards: Vec<ShardResult> =

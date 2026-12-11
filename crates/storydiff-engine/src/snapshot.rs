@@ -349,6 +349,7 @@ pub(crate) fn row(
         baseline,
         head: None,
         ignore_rects: Vec::new(),
+        baseline_ignore_rects: Vec::new(),
         hot_mismatch: false,
         unstable: false,
         truncated: false,

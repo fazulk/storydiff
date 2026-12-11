@@ -11,7 +11,7 @@ use storydiff_core::{
     BlobId, BuildHeader, BuildId, BuildStatus, BuildSummary, CompareConfigHash, DiffRecord, Digest,
     EnvFingerprint, EventId, GitInfo, ImageRef, PixelHash, Rect, ReviewEvent, SCHEMA_VERSION,
     ShardResult, SnapshotKey, SnapshotResult, StoreMeta, build_status, compute_summary,
-    effective_image,
+    duplicate_snapshot_keys, effective_baseline,
 };
 
 use crate::StoreError;
@@ -91,8 +91,10 @@ pub struct BaselineView {
     pub build: BuildId,
     pub env: EnvFingerprint,
     pub images: BTreeMap<SnapshotKey, ImageRef>,
-    /// Ignore rects captured with each baseline image, when the baseline build captured it.
+    /// Ignore rects captured with each baseline image; keys without rects are absent.
     pub ignore_rects: BTreeMap<SnapshotKey, Vec<Rect>>,
+    /// The review events folded into `images`, sorted.
+    pub review_ids: Vec<EventId>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -235,7 +237,8 @@ impl Store {
     }
 
     /// Summarizes the present shards and persists the summary only when the build is complete.
-    /// A build finalized earlier keeps its first summary.
+    /// A build finalized earlier keeps its first summary. Shards that capture the same key are
+    /// rejected, since they would make the baseline ambiguous.
     pub async fn finalize(
         &self,
         build_id: &BuildId,
@@ -244,6 +247,18 @@ impl Store {
     ) -> Result<BuildSummary, StoreError> {
         let header = self.header(build_id).await?;
         let shards = self.shards(build_id).await?;
+        let duplicates = duplicate_snapshot_keys(
+            shards
+                .iter()
+                .filter(|s| s.count == header.shard_count)
+                .flat_map(|s| &s.rows),
+        );
+        if !duplicates.is_empty() {
+            return Err(StoreError::DuplicateKeys {
+                build: *build_id,
+                keys: duplicates,
+            });
+        }
         let summary = compute_summary(&header, &shards, env_mismatch, duration_ms);
         if !summary.is_complete() {
             return Ok(summary);
@@ -322,35 +337,56 @@ impl Store {
             BaselineSelector::Branch(name) => self.newest_on_branch(name).await?,
             BaselineSelector::Auto => self.auto_baseline(git).await?,
         };
-        let Some(id) = chosen else {
-            return Ok(None);
-        };
-        let build = self
+        match chosen {
+            Some(id) => self.baseline_view(id, None).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// The baseline of build `id` folded with only the pinned review events, so every shard of
+    /// a build sees the same baseline even when reviews of `id` arrive mid-run.
+    pub async fn resolve_baseline_pinned(
+        &self,
+        id: &BuildId,
+        review_ids: &[EventId],
+    ) -> Result<BaselineView, StoreError> {
+        self.baseline_view(*id, Some(review_ids)).await
+    }
+
+    async fn baseline_view(
+        &self,
+        id: BuildId,
+        pinned: Option<&[EventId]>,
+    ) -> Result<BaselineView, StoreError> {
+        let mut build = self
             .load_build(&id)
             .await?
             .ok_or(StoreError::BuildNotFound(id))?;
         if build.summary.is_none() {
             return Err(StoreError::IncompleteBuild(id));
         }
+        if let Some(pinned) = pinned {
+            build.reviews.retain(|e| pinned.contains(&e.id));
+        }
         let policy = build.header.accept_policy;
         let mut images = BTreeMap::new();
         let mut ignore_rects = BTreeMap::new();
         for row in &build.rows {
-            let Some(img) = effective_image(row, &build.reviews, policy) else {
+            let Some((img, rects)) = effective_baseline(row, &build.reviews, policy) else {
                 continue;
             };
-            let captured_here = row.head.is_some_and(|head| head.pixels == img.pixels);
-            if captured_here && !row.ignore_rects.is_empty() {
-                ignore_rects.insert(row.key.clone(), row.ignore_rects.clone());
+            if !rects.is_empty() {
+                ignore_rects.insert(row.key.clone(), rects.to_vec());
             }
             images.insert(row.key.clone(), img);
         }
-        Ok(Some(BaselineView {
+        Ok(BaselineView {
             build: id,
             env: build.header.env,
             images,
             ignore_rects,
-        }))
+            review_ids: build.reviews.iter().map(|e| e.id).collect(),
+        })
     }
 
     async fn auto_baseline(

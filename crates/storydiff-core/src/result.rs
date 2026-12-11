@@ -133,6 +133,9 @@ pub struct SnapshotResult {
     pub head: Option<ImageRef>,
     #[serde(default)]
     pub ignore_rects: Vec<Rect>,
+    /// Ignore rects captured with `baseline`, carried forward when this row keeps that image.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub baseline_ignore_rects: Vec<Rect>,
     #[serde(default)]
     pub hot_mismatch: bool,
     #[serde(default)]
