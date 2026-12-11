@@ -1674,6 +1674,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "storydiff-server"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "chrono",
+ "futures-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "storydiff-core",
+ "storydiff-engine",
+ "storydiff-store",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "ulid",
+]
+
+[[package]]
 name = "storydiff-store"
 version = "0.1.0"
 dependencies = [

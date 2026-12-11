@@ -12,7 +12,7 @@ use storydiff_core::{
     AcceptPolicy, BlobId, BuildHeader, BuildId, BuildStatus, BuildSummary, ConfigError, Decision,
     EnvFingerprint, EventId, ExitCode, FilterConfig, GitInfo, ReviewEvent, ReviewScope,
     ReviewTarget, Reviewer, RunDefaults, SCHEMA_VERSION, SnapshotKey, SnapshotResult, StoryIndex,
-    StorybookInfo, exit_code, story_list_hash,
+    StorybookInfo, build_status, exit_code, story_list_hash,
 };
 use storydiff_image::ImageError;
 use storydiff_store::{BaselineSelector, BaselineView, GitHistory, LoadedBuild, Store, StoreError};
@@ -93,6 +93,8 @@ pub struct ReviewOutcome {
     pub event: ReviewEvent,
     pub status: BuildStatus,
     pub exit_code: ExitCode,
+    /// The reviewed build with `event` folded in.
+    pub build: LoadedBuild,
 }
 
 #[derive(Debug, Error)]
@@ -210,7 +212,7 @@ pub async fn append_review(
     reviewer: Reviewer,
     comment: Option<String>,
 ) -> Result<ReviewOutcome, EngineError> {
-    let build = show_build(store, build_id).await?;
+    let mut build = show_build(store, build_id).await?;
     let scope = match keys {
         // Shards written later would fall under an `All` that nobody saw them for.
         None if build.summary.is_none() => {
@@ -251,11 +253,24 @@ pub async fn append_review(
         comment,
     };
     store.append_review(&event).await?;
-    let status = show_build(store, build_id).await?.status;
+    build.reviews.push(event.clone());
+    build.reviews.sort_by_key(|e| e.id);
+    build.status = build
+        .summary
+        .as_ref()
+        .map_or(BuildStatus::Incomplete, |summary| {
+            build_status(
+                summary,
+                &build.rows,
+                &build.reviews,
+                build.header.accept_policy,
+            )
+        });
     Ok(ReviewOutcome {
         event,
-        exit_code: exit_code(status, false),
-        status,
+        exit_code: exit_code(build.status, false),
+        status: build.status,
+        build,
     })
 }
 

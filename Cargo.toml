@@ -6,6 +6,7 @@ members = [
     "crates/storydiff-store",
     "crates/storydiff-capture",
     "crates/storydiff-engine",
+    "crates/storydiff-server",
     "crates/storydiff-cli",
 ]
 
@@ -22,6 +23,7 @@ storydiff-image = { path = "crates/storydiff-image" }
 storydiff-store = { path = "crates/storydiff-store" }
 storydiff-capture = { path = "crates/storydiff-capture" }
 storydiff-engine = { path = "crates/storydiff-engine" }
+storydiff-server = { path = "crates/storydiff-server" }
 
 async-trait = "0.1"
 axum = "0.8"
