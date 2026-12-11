@@ -213,6 +213,11 @@ async fn handle(
             false => StatusCode::NOT_FOUND.into_response(),
         },
         Method::PUT => {
+            if headers.get("content-length").and_then(|v| v.to_str().ok())
+                != Some(&body.len().to_string())
+            {
+                return s3_error(StatusCode::LENGTH_REQUIRED, "MissingContentLength");
+            }
             if headers.get("if-none-match").map(|v| v.as_bytes()) != Some(b"*") {
                 return s3_error(StatusCode::BAD_REQUEST, "MissingIfNoneMatch");
             }

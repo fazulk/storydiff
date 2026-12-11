@@ -135,7 +135,7 @@ jobs:
         with:
           node-version: 22
       - run: npm ci
-      - uses: fazulk/storydiff@v0.1.0
+      - uses: fazulk/storydiff@v0.1.1
         with:
           storybook-build-cmd: npm run build-storybook
 ```

@@ -314,6 +314,10 @@ impl S3ObjectStore {
                 .request(method.clone(), target.url.clone())
                 .header("authorization", authorization)
                 .body(body.clone());
+            if method == Method::PUT {
+                // Cloudflare R2 rejects 0-byte PUTs with HTTP 411 unless Content-Length is explicit.
+                request = request.header("content-length", body.len());
+            }
             for (name, value) in headers.iter().filter(|(name, _)| *name != "host") {
                 request = request.header(*name, *value);
             }
