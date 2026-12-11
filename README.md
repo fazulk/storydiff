@@ -86,7 +86,7 @@ A server bound to anything but loopback can be reached from the network. Pass `-
 storydiff report latest --out storydiff-report
 ```
 
-For a hosted dashboard backed directly by Cloudflare R2 with automatic GitHub Commit Status updates when you click Accept or Reject, see [workers/review/README.md](workers/review/README.md).
+For a multi-repo hosted SaaS with GitHub OAuth sign-in, 1-click repository onboarding, native yellow `in_progress` GitHub App Check Runs, and a Solid 2.0 review studio running all-in-one on Cloudflare (Workers + D1 + R2), see [apps/cloud/README.md](apps/cloud/README.md). For a lightweight single-repo Cloudflare Worker without D1, see [workers/review/README.md](workers/review/README.md).
 
 ## Remote stores
 
@@ -137,7 +137,7 @@ jobs:
         with:
           node-version: 22
       - run: npm ci
-      - uses: fazulk/storydiff@v0.2.0
+      - uses: fazulk/storydiff@v0.3.0
         with:
           storybook-build-cmd: npm run build-storybook
 ```
@@ -151,7 +151,9 @@ The local `.storydiff` store is saved with `actions/cache`. A pull request resto
 | `storybook-dir` | `storybook-static` | Static Storybook to capture. |
 | `storybook-url` | | Running Storybook to capture instead. |
 | `storybook-build-cmd` | | Command run before capture. |
-| `store` | `.storydiff` | Store directory or `s3://` URI. |
+| `store` | `.storydiff` | Store directory, `s3://` URI, or `https://.../api/store` URL. |
+| `project-token` | | Storydiff Cloud project token (`sd_proj_...`). Targets `<cloud-url>/api/store`, exits 0 on pending PR changes while the GitHub App Check Run stays yellow, and skips local caching. |
+| `cloud-url` | | Storydiff Cloud base URL used with `project-token`. |
 | `baseline` | `auto` | Baseline selector. |
 | `only`, `skip` | | Story globs, one per line. |
 | `viewport` | `1200x900@1` | Default viewport. |

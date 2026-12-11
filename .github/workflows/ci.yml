@@ -39,6 +39,13 @@ jobs:
           npm run sync-ui
           npm run typecheck
           npm test
+      - name: Test Storydiff Cloud (Solid 2.0 + Cloudflare Worker)
+        working-directory: apps/cloud
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+          npm test
 
   docker:
     runs-on: ubuntu-latest

@@ -60,10 +60,11 @@ pub enum Command {
 }
 
 /// Where the store lives. `s3://` stores sign requests with `AWS_ACCESS_KEY_ID`,
-/// `AWS_SECRET_ACCESS_KEY`, and optionally `AWS_SESSION_TOKEN`.
+/// `AWS_SECRET_ACCESS_KEY`, and optionally `AWS_SESSION_TOKEN`. `https://` stores authenticate
+/// with `--store-token`, `STORYDIFF_STORE_TOKEN`, or `STORYDIFF_PROJECT_TOKEN`.
 #[derive(Debug, Args)]
 pub struct StoreTarget {
-    /// Store directory, or `s3://bucket[/prefix]`.
+    /// Store directory, `s3://bucket[/prefix]`, or `https://.../api/store`.
     #[arg(
         long,
         env = "STORYDIFF_STORE",
@@ -71,6 +72,13 @@ pub struct StoreTarget {
         value_parser = parse_store
     )]
     pub store: StoreLocation,
+    /// Bearer token for `https://` Storydiff Cloud stores [default: $STORYDIFF_STORE_TOKEN or $STORYDIFF_PROJECT_TOKEN].
+    #[arg(
+        long = "store-token",
+        env = "STORYDIFF_STORE_TOKEN",
+        hide_env_values = true
+    )]
+    pub store_token: Option<Secret>,
     /// S3-compatible endpoint such as MinIO or R2, addressed path-style [default: AWS].
     #[arg(long = "s3-endpoint", env = "STORYDIFF_S3_ENDPOINT")]
     pub s3_endpoint: Option<Url>,

@@ -15,8 +15,14 @@ inputs:
     description: Command that builds the Storybook first, such as `npm run build-storybook`.
     default: ""
   store:
-    description: Store directory, or `s3://bucket/prefix`.
+    description: Store directory, `s3://bucket/prefix`, or `https://.../api/store`.
     default: .storydiff
+  project-token:
+    description: Storydiff Cloud project token (`sd_proj_...`). Automatically targets `<cloud-url>/api/store`, exits 0 on pending changes while the GitHub App Check Run stays yellow, and skips local caching.
+    default: ""
+  cloud-url:
+    description: Storydiff Cloud base URL (used with `project-token`, e.g. `https://storydiff-review.fazulk.workers.dev`).
+    default: ""
   s3-endpoint:
     description: S3-compatible endpoint for MinIO or R2. Credentials come from AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.
     default: ""
@@ -165,7 +171,7 @@ runs:
 
     - name: Restore storydiff store
       id: store-cache
-      if: inputs.cache-store == 'true' && !startsWith(inputs.store, 's3://')
+      if: inputs.cache-store == 'true' && inputs.project-token == '' && !startsWith(inputs.store, 's3://') && !startsWith(inputs.store, 'https://') && !startsWith(inputs.store, 'http://')
       uses: actions/cache/restore@v4
       with:
         path: ${{ inputs.store }}
@@ -189,6 +195,8 @@ runs:
         STORYBOOK_DIR: ${{ inputs.storybook-dir }}
         STORYBOOK_URL: ${{ inputs.storybook-url }}
         STORE: ${{ inputs.store }}
+        PROJECT_TOKEN: ${{ inputs.project-token }}
+        CLOUD_URL: ${{ inputs.cloud-url }}
         S3_ENDPOINT: ${{ inputs.s3-endpoint }}
         S3_REGION: ${{ inputs.s3-region }}
         BASELINE: ${{ inputs.baseline }}
@@ -205,13 +213,36 @@ runs:
         PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       run: |
-        args=(run --json --store "$STORE" --viewport "$VIEWPORT" --nav "$NAV" --threshold "$THRESHOLD")
+        effective_store="$STORE"
+        effective_exit_zero="$EXIT_ZERO_ON_CHANGES"
+        if [ -n "$PROJECT_TOKEN" ]; then
+          if [ -z "$CLOUD_URL" ]; then
+            echo "::error title=storydiff::project-token requires cloud-url (for example https://storydiff.example.com)"
+            exit 3
+          fi
+          case "$CLOUD_URL" in
+            https://*|http://*) ;;
+            *)
+              echo "::error title=storydiff::cloud-url must start with https:// or http://"
+              exit 3
+              ;;
+          esac
+          cloud_base="${CLOUD_URL%%#*}"
+          cloud_base="${cloud_base%%\?*}"
+          effective_store="${cloud_base%/}/api/store"
+          export STORYDIFF_STORE_TOKEN="$PROJECT_TOKEN"
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            effective_exit_zero=true
+          fi
+        fi
+
+        args=(run --json --store "$effective_store" --viewport "$VIEWPORT" --nav "$NAV" --threshold "$THRESHOLD")
         args+=(--storybook "${STORYBOOK_URL:-$STORYBOOK_DIR}")
         [ -n "$S3_ENDPOINT" ] && args+=(--s3-endpoint "$S3_ENDPOINT")
         [ -n "$S3_REGION" ] && args+=(--s3-region "$S3_REGION")
         [ -n "$CONCURRENCY" ] && args+=(--concurrency "$CONCURRENCY")
         [ -n "$CHROME_PATH" ] && args+=(--chrome "$CHROME_PATH")
-        [ "$EXIT_ZERO_ON_CHANGES" = true ] && args+=(--exit-zero-on-changes)
+        [ "$effective_exit_zero" = true ] && args+=(--exit-zero-on-changes)
         while IFS= read -r glob; do [ -n "$glob" ] && args+=(--only "$glob"); done <<< "$ONLY"
         while IFS= read -r glob; do [ -n "$glob" ] && args+=(--skip "$glob"); done <<< "$SKIP"
 
@@ -269,7 +300,7 @@ runs:
         fi
 
     - name: Save storydiff store
-      if: inputs.cache-store == 'true' && !startsWith(inputs.store, 's3://') && steps.run.outputs.build-id != '' && github.event_name == 'push'
+      if: inputs.cache-store == 'true' && inputs.project-token == '' && !startsWith(inputs.store, 's3://') && !startsWith(inputs.store, 'https://') && !startsWith(inputs.store, 'http://') && steps.run.outputs.build-id != '' && github.event_name == 'push'
       uses: actions/cache/save@v4
       with:
         path: ${{ inputs.store }}
@@ -277,12 +308,14 @@ runs:
 
     - name: Export storydiff report
       id: report
-      if: steps.run.outputs.build-id != ''
+      if: inputs.upload-report == 'true' && inputs.project-token == '' && steps.run.outputs.build-id != ''
       shell: bash
       env:
         STORYDIFF: ${{ steps.bin.outputs.path }}
         BUILD_ID: ${{ steps.run.outputs.build-id }}
         STORE: ${{ inputs.store }}
+        PROJECT_TOKEN: ${{ inputs.project-token }}
+        CLOUD_URL: ${{ inputs.cloud-url }}
         S3_ENDPOINT: ${{ inputs.s3-endpoint }}
         S3_REGION: ${{ inputs.s3-region }}
       run: |
@@ -304,12 +337,14 @@ runs:
         if-no-files-found: warn
 
     - name: Report to GitHub
-      if: steps.run.outputs.build-id != ''
+      if: inputs.project-token == '' && steps.run.outputs.build-id != ''
       shell: bash
       env:
         STORYDIFF: ${{ steps.bin.outputs.path }}
         BUILD_ID: ${{ steps.run.outputs.build-id }}
         STORE: ${{ inputs.store }}
+        PROJECT_TOKEN: ${{ inputs.project-token }}
+        CLOUD_URL: ${{ inputs.cloud-url }}
         S3_ENDPOINT: ${{ inputs.s3-endpoint }}
         S3_REGION: ${{ inputs.s3-region }}
         COMMENT_ON_PR: ${{ inputs.comment-on-pr }}

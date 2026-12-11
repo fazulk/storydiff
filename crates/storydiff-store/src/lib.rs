@@ -3,6 +3,7 @@
 
 mod fsck;
 mod git;
+mod http;
 mod object_store;
 mod repository;
 mod s3;
@@ -13,28 +14,37 @@ use std::path::PathBuf;
 
 use storydiff_core::{BuildId, EventId, SnapshotKey};
 use thiserror::Error;
+use url::Url;
 
 pub use fsck::FsckReport;
 pub use git::{GitHistory, LocalGit};
+pub use http::{HttpConfig, HttpObjectStore};
 pub use object_store::{FsObjectStore, ObjectStore, PutOutcome};
 pub use repository::{BaselineSelector, BaselineView, CachedDiff, LoadedBuild, Store};
 pub use s3::{S3Config, S3ObjectStore, S3Uri, error_chain};
 
-/// Where a store lives: a local directory or `s3://bucket[/prefix]`.
+/// Where a store lives: a local directory, `s3://bucket[/prefix]`, or `https://.../api/store`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreLocation {
     Fs(PathBuf),
     S3(S3Uri),
+    Http(Url),
 }
 
 impl StoreLocation {
-    /// `s3://` selects S3, any other `scheme://` is refused, and everything else is a path.
+    /// `s3://` selects S3, `https://`/`http://` selects an HTTP store, any other `scheme://` is
+    /// refused, and everything else is a local path.
     pub fn parse(s: &str) -> Result<Self, StoreError> {
         if s.starts_with("s3://") {
             S3Uri::parse(s).map(Self::S3)
+        } else if s.starts_with("https://") || s.starts_with("http://") {
+            let url = Url::parse(s)
+                .map_err(|e| StoreError::Config(format!("invalid HTTP store URL: {e}")))?;
+            http::validate_http_base(&url)?;
+            Ok(Self::Http(url))
         } else if let Some((scheme, _)) = s.split_once("://") {
             Err(StoreError::Config(format!(
-                "unsupported store URI scheme {scheme:?}; use a directory or s3://bucket[/prefix]"
+                "unsupported store URI scheme {scheme:?}; use a directory, s3://bucket[/prefix], or https://.../api/store"
             )))
         } else {
             Ok(Self::Fs(PathBuf::from(s)))
@@ -47,6 +57,7 @@ impl fmt::Display for StoreLocation {
         match self {
             Self::Fs(path) => path.display().fmt(f),
             Self::S3(uri) => uri.fmt(f),
+            Self::Http(url) => url.as_str().fmt(f),
         }
     }
 }
@@ -133,7 +144,15 @@ mod tests {
             })
         );
         assert_eq!(s3.to_string(), "s3://bucket/team/ci");
-        for bad in ["s3://", "s3://b/../x", "gs://bucket", "https://host/x"] {
+        let http = StoreLocation::parse("https://cloud.example.com/api/store").unwrap();
+        assert_eq!(http.to_string(), "https://cloud.example.com/api/store");
+        for bad in [
+            "s3://",
+            "s3://b/../x",
+            "gs://bucket",
+            "https://user:pass@host/x",
+            "https://host/x?q=1",
+        ] {
             assert!(
                 matches!(StoreLocation::parse(bad), Err(StoreError::Config(_))),
                 "accepted {bad:?}"

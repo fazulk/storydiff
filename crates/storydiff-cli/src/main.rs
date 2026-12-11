@@ -16,7 +16,8 @@ use storydiff_engine::{
 use storydiff_image::{ImageError, compare_pair_png};
 use storydiff_server::{ServerConfig, ServerError, export_static_report};
 use storydiff_store::{
-    FsObjectStore, LocalGit, ObjectStore, S3Config, S3ObjectStore, Store, StoreLocation,
+    FsObjectStore, HttpConfig, HttpObjectStore, LocalGit, ObjectStore, S3Config, S3ObjectStore,
+    Store, StoreLocation,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -143,6 +144,10 @@ async fn open_store(target: &StoreTarget, create: bool) -> Result<Store, Failure
             uri.clone(),
             target.s3_endpoint.clone(),
             target.s3_region.clone(),
+        )?)?),
+        StoreLocation::Http(base) => Arc::new(HttpObjectStore::new(HttpConfig::from_env(
+            base.clone(),
+            target.store_token.as_ref().map(|s| s.0.clone()),
         )?)?),
     };
     if create {

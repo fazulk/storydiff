@@ -1,0 +1,27 @@
+{
+  "name": "storydiff-cloud",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "typecheck": "tsc -p tsconfig.worker.json --noEmit && tsc -p tsconfig.web.json --noEmit",
+    "test": "node --experimental-strip-types --test test/*.test.mjs",
+    "db:migrate:local": "wrangler d1 migrations apply storydiff-cloud --local",
+    "db:migrate:remote": "wrangler d1 migrations apply storydiff-cloud --remote",
+    "deploy": "npm run build && wrangler deploy"
+  },
+  "dependencies": {
+    "@solidjs/router": "^2.0.1",
+    "@solidjs/web": "^2.0.5",
+    "solid-js": "^2.0.5"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250501.0",
+    "@solidjs/vite-plugin": "^3.0.1",
+    "typescript": "^5.8.3",
+    "vite": "^8.4.2",
+    "wrangler": "^4.173.1"
+  }
+}
