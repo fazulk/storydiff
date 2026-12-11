@@ -893,6 +893,17 @@ async fn static_report_is_self_contained() {
                 .is_err()
         );
         assert_eq!(read(&outside), b"keep");
+
+        let outside_dir = out.path().join("outside-dir");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let sym_root = out.path().join("sym-root");
+        symlink(&outside_dir, &sym_root).unwrap();
+        assert!(
+            export_static_report(&f.store, &f.complete, &sym_root)
+                .await
+                .is_err()
+        );
+        assert!(std::fs::read_dir(&outside_dir).unwrap().next().is_none());
     }
 }
 
