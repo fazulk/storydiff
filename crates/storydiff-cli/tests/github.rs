@@ -211,13 +211,24 @@ async fn github_api(
         .and_then(|p| p.parse::<usize>().ok())
         .unwrap_or(1);
     match (method, path) {
+        (Method::GET, "/user") => (
+            StatusCode::FORBIDDEN,
+            axum::Json(json!({ "message": "Resource not accessible by integration" })),
+        )
+            .into_response(),
         (Method::GET, COMMENTS_PATH) => {
             let list: Vec<Value> = gh
                 .comments
                 .iter()
                 .skip((page - 1) * 100)
                 .take(100)
-                .map(|(id, body)| json!({ "id": id, "body": body }))
+                .map(|(id, body)| {
+                    json!({
+                        "id": id,
+                        "body": body,
+                        "user": { "login": "github-actions[bot]", "type": "Bot" }
+                    })
+                })
                 .collect();
             axum::Json(Value::Array(list)).into_response()
         }
@@ -419,6 +430,7 @@ fn post_comment_creates_then_updates_one_sticky_comment() {
     assert_eq!(
         lines,
         [
+            "GET /user".to_owned(),
             format!("GET {COMMENTS_PATH}?per_page=100&page=1"),
             format!("GET {COMMENTS_PATH}?per_page=100&page=2"),
             format!("POST {COMMENTS_PATH}"),
@@ -432,7 +444,7 @@ fn post_comment_creates_then_updates_one_sticky_comment() {
         assert!(header("user-agent").starts_with("storydiff/"));
     }
     assert!(
-        calls[2].body["body"]
+        calls[3].body["body"]
             .as_str()
             .unwrap()
             .starts_with("<!-- storydiff:pr-comment -->")
@@ -448,6 +460,7 @@ fn post_comment_creates_then_updates_one_sticky_comment() {
     assert_eq!(
         lines,
         [
+            "GET /user".to_owned(),
             format!("GET {COMMENTS_PATH}?per_page=100&page=1"),
             format!("GET {COMMENTS_PATH}?per_page=100&page=2"),
             format!("PATCH /repos/o/r/issues/comments/{created}"),
@@ -590,5 +603,5 @@ fn github_api_errors_exit_4() {
     assert!(stderr.contains("403 Forbidden"), "{stderr}");
     assert!(stderr.contains("pull-requests: write"), "{stderr}");
     assert!(!stderr.contains(TOKEN), "{stderr}");
-    assert_eq!(requests(&state).len(), 1);
+    assert_eq!(requests(&state).len(), 2);
 }

@@ -611,22 +611,38 @@ async fn ci_github_cmd(args: CiGithubArgs) -> Result<(), Failure> {
     let pr = args
         .post_comment
         .then(|| {
-            args.pr.or(build.header.git.pr).ok_or_else(|| {
+            let pr = args.pr.or(build.header.git.pr).ok_or_else(|| {
                 Failure::usage("--post-comment needs --pr or a build recorded with --pr")
-            })
+            })?;
+            if pr == 0 {
+                return Err(Failure::usage(
+                    "--pr must be a positive pull request number",
+                ));
+            }
+            Ok(pr)
         })
         .transpose()?;
     let sha = args
         .check_run
         .then(|| {
-            args.sha
+            let sha = args
+                .sha
                 .filter(|s| !s.is_empty())
-                .or_else(|| build.header.git.commit.clone())
+                .or_else(|| build.header.git.commit.clone().filter(|s| !s.is_empty()))
+                .or_else(|| std::env::var("GITHUB_SHA").ok().filter(|s| !s.is_empty()))
                 .ok_or_else(|| {
                     Failure::usage(
-                        "--check-run needs --sha, GITHUB_SHA, or a build recorded with a commit",
+                        "--check-run needs --sha, a build recorded with a commit, or GITHUB_SHA",
                     )
-                })
+                })?;
+            let valid_sha =
+                matches!(sha.len(), 7..=64) && sha.bytes().all(|b| b.is_ascii_hexdigit());
+            if !valid_sha {
+                return Err(Failure::usage(format!(
+                    "invalid commit SHA {sha:?}; expected a hex Git commit hash"
+                )));
+            }
+            Ok(sha)
         })
         .transpose()?;
 
@@ -647,14 +663,24 @@ async fn ci_github_cmd(args: CiGithubArgs) -> Result<(), Failure> {
 
     let mut comment_id = None;
     let mut check_run_id = None;
+    let mut errors = Vec::new();
     if let Some(client) = &client {
         if let Some(pr) = pr {
-            comment_id = Some(client.upsert_pr_comment(pr, &markdown).await?);
+            match client.upsert_pr_comment(pr, &markdown).await {
+                Ok(id) => comment_id = Some(id),
+                Err(err) => errors.push(err.to_string()),
+            }
         }
         if let Some(sha) = &sha {
             let body = check_run_body(&args.check_name, sha, &build, &markdown, report_url);
-            check_run_id = Some(client.create_check_run(&body).await?);
+            match client.create_check_run(&body).await {
+                Ok(id) => check_run_id = Some(id),
+                Err(err) => errors.push(err.to_string()),
+            }
         }
+    }
+    if !errors.is_empty() {
+        return Err(Failure::infra(errors.join("; ")));
     }
     if args.store.json {
         print_json(&json!({

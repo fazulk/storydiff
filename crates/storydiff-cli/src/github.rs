@@ -18,7 +18,7 @@ const MAX_CELL_CHARS: usize = 300;
 /// GitHub refuses comment bodies and check run summaries longer than about 65,535 characters.
 const GITHUB_BODY_LIMIT_BYTES: usize = 65_000;
 const COMMENT_PAGE_SIZE: usize = 100;
-const MAX_COMMENT_PAGES: u32 = 10;
+const MAX_COMMENT_PAGES: u32 = 50;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Repo {
@@ -150,7 +150,10 @@ fn escape_table_cell(value: &str) -> String {
             break;
         }
         match c {
-            '|' => out.push_str("\\|"),
+            '\\' | '|' | '[' | ']' | '*' | '_' | '`' => {
+                out.push('\\');
+                out.push(c);
+            }
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '\r' | '\n' => out.push(' '),
@@ -158,6 +161,17 @@ fn escape_table_cell(value: &str) -> String {
         }
     }
     out
+}
+
+fn shell_quote(value: &str) -> String {
+    if !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@' | b'/'))
+    {
+        return value.to_owned();
+    }
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 fn verdict_cell(verdict: &Verdict) -> String {
@@ -302,7 +316,9 @@ pub fn render_pr_markdown(build: &LoadedBuild, report_url: Option<&str>) -> Stri
                 "The build is not finalized, so accept snapshots one key at a time, \
                  or run `storydiff finalize {}` once every shard has run:\n\n\
                  ```sh\nstorydiff review accept --build {} --key {}\n```",
-                h.id, h.id, first.row.key
+                h.id,
+                h.id,
+                shell_quote(&first.row.key.to_string())
             );
         }
     }
@@ -426,7 +442,13 @@ impl GithubClient {
         Ok(created.id)
     }
 
+    async fn viewer_login(&self) -> Option<String> {
+        let user: CommentUser = self.send(Method::GET, "/user", None).await.ok()?;
+        (!user.login.is_empty()).then_some(user.login)
+    }
+
     async fn find_sticky_comment(&self, pr: u32) -> Result<Option<u64>, GithubError> {
+        let viewer = self.viewer_login().await;
         for page in 1..=MAX_COMMENT_PAGES {
             let path = format!(
                 "/repos/{}/issues/{pr}/comments?per_page={COMMENT_PAGE_SIZE}&page={page}",
@@ -434,9 +456,20 @@ impl GithubClient {
             );
             let comments: Vec<Comment> = self.send(Method::GET, &path, None).await?;
             let sticky = comments.iter().find(|c| {
-                c.body
+                let has_marker = c
+                    .body
                     .as_deref()
-                    .is_some_and(|b| b.trim_start().starts_with(STICKY_MARKER))
+                    .is_some_and(|b| b.trim_start().starts_with(STICKY_MARKER));
+                if !has_marker {
+                    return false;
+                }
+                match (&viewer, &c.user) {
+                    (Some(me), Some(author)) => author.login == *me,
+                    (None, Some(author)) => {
+                        author.kind.eq_ignore_ascii_case("Bot") || author.login.ends_with("[bot]")
+                    }
+                    _ => false,
+                }
             });
             if let Some(comment) = sticky {
                 return Ok(Some(comment.id));
@@ -475,10 +508,20 @@ struct Created {
 }
 
 #[derive(Deserialize)]
+struct CommentUser {
+    #[serde(default)]
+    login: String,
+    #[serde(default, rename = "type")]
+    kind: String,
+}
+
+#[derive(Deserialize)]
 struct Comment {
     id: u64,
     #[serde(default)]
     body: Option<String>,
+    #[serde(default)]
+    user: Option<CommentUser>,
 }
 
 #[cfg(test)]

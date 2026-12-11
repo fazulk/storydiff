@@ -101,7 +101,7 @@ impl fmt::Debug for S3Config {
             .field("bucket", &self.bucket)
             .field("prefix", &self.prefix)
             .field("region", &self.region)
-            .field("endpoint", &self.endpoint.as_ref().map(Url::as_str))
+            .field("endpoint", &self.endpoint.as_ref().map(redacted_url))
             .field("force_path_style", &self.force_path_style)
             .field("access_key_id", &self.access_key_id)
             .field("secret_access_key", &"<redacted>")
@@ -111,6 +111,15 @@ impl fmt::Debug for S3Config {
             )
             .finish()
     }
+}
+
+fn redacted_url(url: &Url) -> String {
+    let mut out = format!("{}://{}", url.scheme(), url.host_str().unwrap_or_default());
+    if let Some(port) = url.port() {
+        out.push_str(&format!(":{port}"));
+    }
+    out.push_str(url.path());
+    out
 }
 
 impl S3Config {
@@ -148,19 +157,21 @@ impl S3Config {
                 "AWS_ENDPOINT_URL",
             ])
             .map(|raw| {
-                Url::parse(&raw)
-                    .map_err(|e| config_error(format!("invalid S3 endpoint {raw:?}: {e}")))
+                Url::parse(&raw).map_err(|e| config_error(format!("invalid S3 endpoint URL: {e}")))
             })
             .transpose()?,
         };
         if let Some(url) = &endpoint {
             let ok = matches!(url.scheme(), "http" | "https")
                 && url.host_str().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
                 && url.query().is_none()
                 && url.fragment().is_none();
             if !ok {
                 return Err(config_error(format!(
-                    "S3 endpoint {url} must be an http(s) URL without a query"
+                    "S3 endpoint {} must be an http(s) URL without credentials, query, or fragment",
+                    redacted_url(url)
                 )));
             }
         }
@@ -207,6 +218,7 @@ struct Target {
 impl S3ObjectStore {
     pub fn new(config: S3Config) -> Result<Self, StoreError> {
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(60))
             .build()
@@ -237,7 +249,7 @@ impl S3ObjectStore {
                 }
                 path_style(origin, ep.path().trim_end_matches('/'))
             }
-            None if c.force_path_style => {
+            None if c.force_path_style || c.bucket.contains('.') => {
                 path_style(format!("https://s3.{}.amazonaws.com", c.region), "")
             }
             None => (
@@ -408,7 +420,7 @@ impl ObjectStore for S3ObjectStore {
         let response = self.send_key(key, Method::PUT, bytes, &headers).await?;
         match response.status() {
             status if status.is_success() => Ok(PutOutcome::Created),
-            StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT => Ok(PutOutcome::AlreadyExists),
+            StatusCode::PRECONDITION_FAILED => Ok(PutOutcome::AlreadyExists),
             _ => Err(unexpected(key, response).await),
         }
     }
@@ -432,6 +444,7 @@ impl ObjectStore for S3ObjectStore {
         };
         let mut keys = Vec::new();
         let mut token: Option<String> = None;
+        let mut seen_tokens = std::collections::HashSet::new();
         loop {
             let mut query = vec![("list-type", "2"), ("prefix", full.as_str())];
             if let Some(token) = &token {
@@ -460,7 +473,16 @@ impl ObjectStore for S3ObjectStore {
                     .filter(|key| validate_key(key).is_ok()),
             );
             match page.next {
-                Some(next) => token = Some(next),
+                Some(next) => {
+                    if !seen_tokens.insert(next.clone()) {
+                        return Err(StoreError::Remote {
+                            key: prefix.to_owned(),
+                            status: Some(200),
+                            message: "repeated ListObjectsV2 continuation token".into(),
+                        });
+                    }
+                    token = Some(next);
+                }
                 None => break,
             }
         }
@@ -476,15 +498,25 @@ struct ListPage {
 }
 
 fn parse_list_page(xml: &str) -> Option<ListPage> {
-    if !xml.contains("<ListBucketResult") {
+    let start = xml.find("<ListBucketResult")?;
+    let end = xml.rfind("</ListBucketResult>")?;
+    if end <= start {
         return None;
     }
-    let keys = elements(xml, "Key")
+    let body = &xml[start..end];
+    let keys = elements(body, "Key")
         .map(unescape)
         .collect::<Option<Vec<_>>>()?;
-    let next = match elements(xml, "IsTruncated").next() {
-        Some("true") => Some(unescape(elements(xml, "NextContinuationToken").next()?)?),
-        _ => None,
+    let next = match elements(body, "IsTruncated").next()?.trim() {
+        "true" => {
+            let token = unescape(elements(body, "NextContinuationToken").next()?)?;
+            if token.is_empty() {
+                return None;
+            }
+            Some(token)
+        }
+        "false" => None,
+        _ => return None,
     };
     Some(ListPage { keys, next })
 }

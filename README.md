@@ -163,7 +163,7 @@ The local `.storydiff` store is saved with `actions/cache`. A pull request resto
 
 The action also has `s3-endpoint`, `s3-region`, `concurrency`, `nav`, `report-artifact-name`, `accept-on-default-branch`, `chrome-path`, and `github-token` inputs. Its outputs are `build-id`, `status`, `exit-code`, `changed-count`, `new-count`, `errored-count`, and `report-dir`. The job exits with the `storydiff run` exit code.
 
-Pull requests from forks get a read-only token. The action then writes the job summary and logs a warning instead of commenting.
+Pull requests from forks get a read-only token and no repository secrets. With a local cached store, the action still runs the diff, writes the job summary, and logs a warning instead of commenting. When using `store: s3://...`, fork workflows without S3 credentials cannot open the bucket; either fall back to a local store on fork PRs or expose read-only credentials separately.
 
 Two runs on the same pull request at once can both create a comment. The `concurrency` group in the example prevents that.
 
@@ -183,7 +183,7 @@ It finds its earlier comment by the `<!-- storydiff:pr-comment -->` marker and e
 
 ## Docker
 
-The image uses Debian bookworm's Chromium package and a fixed set of fonts, so every machine that runs it renders the same pixels.
+The image installs Debian bookworm's Chromium package and a fixed font set. To guarantee byte-identical pixels across rebuilds and runners, build the image once for one architecture, push it to a registry, and pin it by digest (`image@sha256:...`) in CI.
 
 ```sh
 docker build -t storydiff .

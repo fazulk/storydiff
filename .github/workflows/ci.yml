@@ -40,3 +40,12 @@ jobs:
       - run: docker build -t storydiff:ci .
       - run: docker run --rm storydiff:ci browser path --json
       - run: docker run --rm storydiff:ci bench --runs 3
+      - name: Capture fixture inside container
+        run: |
+          mkdir -p /tmp/storydiff-docker-test/store
+          cp -R crates/storydiff-capture/tests/fixtures/storybook /tmp/storydiff-docker-test/sb
+          chmod -R a+rwX /tmp/storydiff-docker-test
+          docker run --rm -v /tmp/storydiff-docker-test:/work --user "$(id -u):$(id -g)" \
+            storydiff:ci run --storybook /work/sb --store /work/store --only "example-button--primary" --accept
+          docker run --rm -v /tmp/storydiff-docker-test:/work --user "$(id -u):$(id -g)" \
+            storydiff:ci fsck --store /work/store

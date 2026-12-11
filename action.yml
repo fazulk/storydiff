@@ -156,10 +156,9 @@ runs:
       uses: actions/cache/restore@v4
       with:
         path: ${{ inputs.store }}
-        key: storydiff-store-${{ runner.os }}-${{ github.ref_name }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+        key: storydiff-store-${{ runner.os }}-${{ github.event_name == 'pull_request' && github.base_ref || github.ref_name }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
         restore-keys: |
-          storydiff-store-${{ runner.os }}-${{ github.base_ref }}-
-          storydiff-store-${{ runner.os }}-${{ github.ref_name }}-
+          storydiff-store-${{ runner.os }}-${{ github.base_ref != '' && github.base_ref || github.ref_name }}-
           storydiff-store-${{ runner.os }}-${{ github.event.repository.default_branch }}-
 
     - name: Build Storybook
@@ -205,8 +204,13 @@ runs:
 
         baseline="$BASELINE"
         case "$GITHUB_EVENT_NAME" in
-          pull_request | pull_request_target)
-            args+=(--pr "$PR_NUMBER" --branch "$GITHUB_HEAD_REF" --commit "$PR_HEAD_SHA")
+          pull_request_target)
+            echo "::error title=storydiff::Refusing pull_request_target because its default checkout is the base branch, not the pull request head. Trigger this action on pull_request instead."
+            exit 3
+            ;;
+          pull_request)
+            checked_out_sha="$(git rev-parse HEAD 2>/dev/null || printf '%s' "$PR_HEAD_SHA")"
+            args+=(--pr "$PR_NUMBER" --branch "$GITHUB_HEAD_REF" --commit "$checked_out_sha")
             if [ "$baseline" = auto ] && [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" = true ]; then
               echo "::notice title=storydiff::Shallow checkout, so the baseline is the latest build of ${GITHUB_BASE_REF}. Check out with fetch-depth: 0 to match baselines by commit."
               baseline="branch:${GITHUB_BASE_REF}"
@@ -219,6 +223,9 @@ runs:
             ;;
         esac
         args+=(--baseline "$baseline")
+        if [ "$RUNNER_OS" = Linux ] && [ -z "${STORYDIFF_NO_SANDBOX:-}" ]; then
+          export STORYDIFF_NO_SANDBOX=1
+        fi
 
         result="$RUNNER_TEMP/storydiff-run.json"
         set +e
@@ -248,7 +255,7 @@ runs:
         fi
 
     - name: Save storydiff store
-      if: inputs.cache-store == 'true' && !startsWith(inputs.store, 's3://') && steps.run.outputs.build-id != ''
+      if: inputs.cache-store == 'true' && !startsWith(inputs.store, 's3://') && steps.run.outputs.build-id != '' && github.event_name == 'push'
       uses: actions/cache/save@v4
       with:
         path: ${{ inputs.store }}

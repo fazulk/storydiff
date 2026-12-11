@@ -474,8 +474,8 @@ pub struct CiGithubArgs {
     /// Pull request number [default: the one recorded on the build].
     #[arg(long)]
     pub pr: Option<u32>,
-    /// Commit the check run attaches to [default: the one recorded on the build].
-    #[arg(long, env = "GITHUB_SHA")]
+    /// Commit the check run attaches to [default: build commit, then GITHUB_SHA].
+    #[arg(long)]
     pub sha: Option<String>,
     #[arg(long, env = "GITHUB_TOKEN", hide_env_values = true)]
     pub token: Option<Secret>,
