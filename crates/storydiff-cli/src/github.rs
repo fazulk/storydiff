@@ -336,6 +336,36 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+const GITHUB_STATUS_DESCRIPTION_LIMIT_CHARS: usize = 140;
+
+fn truncate_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
+pub fn commit_status_state(status: BuildStatus) -> &'static str {
+    match status {
+        BuildStatus::Passed | BuildStatus::Accepted => "success",
+        BuildStatus::Pending | BuildStatus::Incomplete => "pending",
+        BuildStatus::Rejected | BuildStatus::Failed => "failure",
+    }
+}
+
+pub fn commit_status_body(context: &str, build: &LoadedBuild, target_url: Option<&str>) -> Value {
+    let title = check_title(build);
+    let mut body = json!({
+        "state": commit_status_state(build.status),
+        "context": context,
+        "description": truncate_chars(&title, GITHUB_STATUS_DESCRIPTION_LIMIT_CHARS),
+    });
+    if let Some(url) = target_url {
+        body["target_url"] = json!(url);
+    }
+    body
+}
+
 pub fn check_run_body(
     name: &str,
     head_sha: &str,
@@ -498,6 +528,11 @@ impl GithubClient {
 
     pub async fn create_check_run(&self, body: &Value) -> Result<u64, GithubError> {
         let path = format!("/repos/{}/check-runs", self.repo);
+        self.send_for_id(Method::POST, &path, body).await
+    }
+
+    pub async fn create_commit_status(&self, sha: &str, body: &Value) -> Result<u64, GithubError> {
+        let path = format!("/repos/{}/statuses/{sha}", self.repo);
         self.send_for_id(Method::POST, &path, body).await
     }
 }

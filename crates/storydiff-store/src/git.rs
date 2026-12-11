@@ -51,6 +51,8 @@ impl GitHistory for LocalGit {
                 .line(&["rev-parse", "--abbrev-ref", "HEAD"])
                 .filter(|branch| branch != "HEAD"),
             pr: None,
+            repo: None,
+            pr_head_sha: None,
         }
     }
 

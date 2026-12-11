@@ -34,6 +34,8 @@ fn header(id: BuildId, shard_count: u32) -> BuildHeader {
             commit: Some("0123456789abcdef".into()),
             branch: Some("feature/x".into()),
             pr: Some(7),
+            repo: None,
+            pr_head_sha: None,
         },
         storybook: StorybookInfo {
             source: "./storybook-static".into(),

@@ -32,6 +32,13 @@ jobs:
       - run: cargo test --workspace
         env:
           STORYDIFF_NO_SANDBOX: "1"
+      - name: Test Cloudflare Worker dashboard
+        working-directory: workers/review
+        run: |
+          npm ci
+          npm run sync-ui
+          npm run typecheck
+          npm test
 
   docker:
     runs-on: ubuntu-latest

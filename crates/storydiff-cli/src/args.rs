@@ -133,6 +133,12 @@ pub struct GitArgs {
     /// Pull request number to record.
     #[arg(long)]
     pub pr: Option<u32>,
+    /// Repository slug (`owner/name`) to record [default: $GITHUB_REPOSITORY].
+    #[arg(long, env = "GITHUB_REPOSITORY")]
+    pub repo: Option<String>,
+    /// Pull request head commit SHA when the checkout is a merge commit.
+    #[arg(long = "pr-head-sha")]
+    pub pr_head_sha: Option<String>,
 }
 
 impl GitArgs {
@@ -141,6 +147,8 @@ impl GitArgs {
             commit: self.commit.clone(),
             branch: self.branch.clone(),
             pr: self.pr,
+            repo: self.repo.clone().filter(|s| !s.is_empty()),
+            pr_head_sha: self.pr_head_sha.clone().filter(|s| !s.is_empty()),
         }
     }
 }
@@ -466,6 +474,9 @@ pub struct CiGithubArgs {
     /// Create a completed check run on the commit.
     #[arg(long = "check-run")]
     pub check_run: bool,
+    /// Post a GitHub Commit Status (`pending` for unreviewed changes, `success` for passed/accepted, `failure` for rejected/errored).
+    #[arg(long = "commit-status")]
+    pub commit_status: bool,
     #[arg(long = "check-name", default_value = "storydiff")]
     pub check_name: String,
     /// Repository as `owner/name`.

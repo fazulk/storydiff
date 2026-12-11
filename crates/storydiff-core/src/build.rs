@@ -28,6 +28,12 @@ pub struct GitInfo {
     pub commit: Option<String>,
     pub branch: Option<String>,
     pub pr: Option<u32>,
+    /// Repository slug (`owner/name`), when known (for example from `GITHUB_REPOSITORY`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// Pull request head commit SHA when the checkout is a synthetic merge commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_head_sha: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,6 +158,8 @@ mod tests {
                 commit: Some("abc123".into()),
                 branch: Some("main".into()),
                 pr: Some(42),
+                repo: Some("owner/repo".into()),
+                pr_head_sha: Some("0123456789abcdef0123456789abcdef01234567".into()),
             },
             storybook: StorybookInfo {
                 source: "./storybook-static".into(),

@@ -86,6 +86,8 @@ A server bound to anything but loopback can be reached from the network. Pass `-
 storydiff report latest --out storydiff-report
 ```
 
+For a hosted dashboard backed directly by Cloudflare R2 with automatic GitHub Commit Status updates when you click Accept or Reject, see [workers/review/README.md](workers/review/README.md).
+
 ## Remote stores
 
 Any command that takes `--store` also takes an S3 URI. storydiff signs requests with `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_SESSION_TOKEN`.
@@ -135,7 +137,7 @@ jobs:
         with:
           node-version: 22
       - run: npm ci
-      - uses: fazulk/storydiff@v0.1.1
+      - uses: fazulk/storydiff@v0.2.0
         with:
           storybook-build-cmd: npm run build-storybook
 ```
@@ -157,6 +159,8 @@ The local `.storydiff` store is saved with `actions/cache`. A pull request resto
 | `exit-zero-on-changes` | `false` | Pass the job when changes only wait for review. |
 | `comment-on-pr` | `true` | Keep one storydiff comment on the pull request. Needs `pull-requests: write`. |
 | `create-check-run` | `false` | Add a storydiff check run. Needs `checks: write`. |
+| `commit-status` | `false` | Post a GitHub Commit Status (`pending` while unreviewed, `success` when accepted/passed, `failure` when rejected/errored). Needs `statuses: write`. |
+| `report-url-base` | | Hosted review dashboard URL (e.g. a Cloudflare Worker). Links checks and PR comments to `#build=<id>`. |
 | `upload-report` | `true` | Upload the HTML report artifact. |
 | `cache-store` | `true` | Cache a local store with `actions/cache`. |
 | `storydiff-bin` | | Use a prebuilt binary instead of building one. |

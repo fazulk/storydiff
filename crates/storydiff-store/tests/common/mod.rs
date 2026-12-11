@@ -24,6 +24,8 @@ pub fn header(id: BuildId, commit: &str, shard_count: u32) -> BuildHeader {
             commit: Some(commit.into()),
             branch: Some("feature/x".into()),
             pr: Some(7),
+            repo: None,
+            pr_head_sha: None,
         },
         storybook: StorybookInfo {
             source: "./storybook-static".into(),
@@ -150,6 +152,8 @@ impl GitHistory for FakeGit {
             commit: self.ancestors.first().cloned(),
             branch: self.branch.clone(),
             pr: None,
+            repo: None,
+            pr_head_sha: None,
         }
     }
 

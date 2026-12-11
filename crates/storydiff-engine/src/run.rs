@@ -30,6 +30,8 @@ impl<'a> OverriddenGit<'a> {
                 commit: overrides.commit.clone().or(found.commit),
                 branch: overrides.branch.clone().or(found.branch),
                 pr: overrides.pr.or(found.pr),
+                repo: overrides.repo.clone().or(found.repo),
+                pr_head_sha: overrides.pr_head_sha.clone().or(found.pr_head_sha),
             },
         }
     }

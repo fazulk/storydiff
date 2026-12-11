@@ -25,7 +25,9 @@ use crate::args::{
     DiffArgs, FinalizeArgs, ReportArgs, ReviewArgs, ReviewDecision, RunArgs, ServeArgs, ShowArgs,
     StoreArgs, StoreTarget, StoriesArgs,
 };
-use crate::github::{GithubClient, GithubError, check_run_body, render_pr_markdown};
+use crate::github::{
+    GithubClient, GithubError, Repo, check_run_body, commit_status_body, render_pr_markdown,
+};
 
 struct Failure {
     code: ExitCode,
@@ -590,24 +592,44 @@ async fn report_cmd(args: ReportArgs) -> Outcome {
 }
 
 async fn ci_github_cmd(args: CiGithubArgs) -> Result<(), Failure> {
-    let client = if args.post_comment || args.check_run {
-        let token = args
-            .token
-            .map(|t| t.0)
-            .filter(|t| !t.is_empty())
-            .ok_or_else(|| {
-                Failure::usage("--post-comment and --check-run need --token or GITHUB_TOKEN")
-            })?;
-        let repo = args.repo.ok_or_else(|| {
-            Failure::usage("--post-comment and --check-run need --repo or GITHUB_REPOSITORY")
-        })?;
-        Some(GithubClient::new(&args.api_base, repo, token)?)
+    let needs_github = args.post_comment || args.check_run || args.commit_status;
+    let token = if needs_github {
+        Some(
+            args.token
+                .map(|t| t.0)
+                .filter(|t| !t.is_empty())
+                .ok_or_else(|| {
+                    Failure::usage(
+                        "--post-comment, --check-run, and --commit-status need --token or GITHUB_TOKEN",
+                    )
+                })?,
+        )
     } else {
         None
     };
     let store = open_store(&args.store.target, false).await?;
     let id = resolve_build(&store, args.build).await?;
     let build = show_build(&store, &id).await?;
+    let client = if let Some(token) = token {
+        let repo = match args.repo {
+            Some(repo) => repo,
+            None => build
+                .header
+                .git
+                .repo
+                .as_deref()
+                .ok_or_else(|| {
+                    Failure::usage(
+                        "--post-comment, --check-run, and --commit-status need --repo or GITHUB_REPOSITORY",
+                    )
+                })?
+                .parse::<Repo>()
+                .map_err(Failure::usage)?,
+        };
+        Some(GithubClient::new(&args.api_base, repo, token)?)
+    } else {
+        None
+    };
     let pr = args
         .post_comment
         .then(|| {
@@ -622,17 +644,17 @@ async fn ci_github_cmd(args: CiGithubArgs) -> Result<(), Failure> {
             Ok(pr)
         })
         .transpose()?;
-    let sha = args
-        .check_run
+    let sha = (args.check_run || args.commit_status)
         .then(|| {
             let sha = args
                 .sha
                 .filter(|s| !s.is_empty())
+                .or_else(|| build.header.git.pr_head_sha.clone().filter(|s| !s.is_empty()))
                 .or_else(|| build.header.git.commit.clone().filter(|s| !s.is_empty()))
                 .or_else(|| std::env::var("GITHUB_SHA").ok().filter(|s| !s.is_empty()))
                 .ok_or_else(|| {
                     Failure::usage(
-                        "--check-run needs --sha, a build recorded with a commit, or GITHUB_SHA",
+                        "--check-run and --commit-status need --sha, a build recorded with a commit, or GITHUB_SHA",
                     )
                 })?;
             let valid_sha =
@@ -663,6 +685,7 @@ async fn ci_github_cmd(args: CiGithubArgs) -> Result<(), Failure> {
 
     let mut comment_id = None;
     let mut check_run_id = None;
+    let mut commit_status_id = None;
     let mut errors = Vec::new();
     if let Some(client) = &client {
         if let Some(pr) = pr {
@@ -672,10 +695,19 @@ async fn ci_github_cmd(args: CiGithubArgs) -> Result<(), Failure> {
             }
         }
         if let Some(sha) = &sha {
-            let body = check_run_body(&args.check_name, sha, &build, &markdown, report_url);
-            match client.create_check_run(&body).await {
-                Ok(id) => check_run_id = Some(id),
-                Err(err) => errors.push(err.to_string()),
+            if args.check_run {
+                let body = check_run_body(&args.check_name, sha, &build, &markdown, report_url);
+                match client.create_check_run(&body).await {
+                    Ok(id) => check_run_id = Some(id),
+                    Err(err) => errors.push(err.to_string()),
+                }
+            }
+            if args.commit_status {
+                let body = commit_status_body(&args.check_name, &build, report_url);
+                match client.create_commit_status(sha, &body).await {
+                    Ok(id) => commit_status_id = Some(id),
+                    Err(err) => errors.push(err.to_string()),
+                }
             }
         }
     }
@@ -689,6 +721,7 @@ async fn ci_github_cmd(args: CiGithubArgs) -> Result<(), Failure> {
             "markdown": markdown,
             "comment_id": comment_id,
             "check_run_id": check_run_id,
+            "commit_status_id": commit_status_id,
         }));
     }
     Ok(())

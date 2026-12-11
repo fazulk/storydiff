@@ -100,6 +100,8 @@ fn seed_first_shard(store_dir: &Path, rows: Vec<SnapshotResult>, shard_count: u3
                     commit: Some(COMMIT.into()),
                     branch: Some("feature/cards".into()),
                     pr: Some(PR),
+                    repo: None,
+                    pr_head_sha: None,
                 },
                 Some(BuildId(ulid::Ulid::from_parts(1_764_000_000_000, 1))),
                 shard_count,
@@ -247,6 +249,9 @@ async fn github_api(
         }
         (Method::POST, "/repos/o/r/check-runs") => {
             (StatusCode::CREATED, axum::Json(json!({ "id": 555 }))).into_response()
+        }
+        (Method::POST, p) if p.starts_with("/repos/o/r/statuses/") => {
+            (StatusCode::CREATED, axum::Json(json!({ "id": 777 }))).into_response()
         }
         _ => StatusCode::NOT_FOUND.into_response(),
     }
@@ -605,4 +610,78 @@ fn github_api_errors_exit_4() {
     assert!(stderr.contains("pull-requests: write"), "{stderr}");
     assert!(!stderr.contains(TOKEN), "{stderr}");
     assert_eq!(requests(&state).len(), 2);
+}
+
+#[test]
+fn commit_status_reports_pending_success_and_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let changed_only: Vec<SnapshotResult> = pending_rows()
+        .into_iter()
+        .filter(|r| !matches!(r.verdict, Verdict::Errored(_)))
+        .collect();
+    seed_build(&dir.path().join("pending"), changed_only);
+    seed_build(&dir.path().join("failed"), pending_rows());
+    seed_build(
+        &dir.path().join("passed"),
+        vec![row(
+            "button--primary",
+            Verdict::Unchanged {
+                tier: MatchTier::PixelHash,
+            },
+            Some(1),
+            Some(1),
+        )],
+    );
+    let (api, state) = mock_github(0);
+
+    let post = |store: &str, extra: &[&str]| {
+        let mut args = vec![
+            "ci",
+            "github",
+            "--store",
+            store,
+            "--json",
+            "--commit-status",
+            "--repo",
+            "o/r",
+            "--token",
+            TOKEN,
+            "--api-base",
+            &api,
+        ];
+        args.extend_from_slice(extra);
+        let out = storydiff(dir.path(), &args);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(json(&out)["commit_status_id"], 777);
+        let calls = requests(&state);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].method, Method::POST);
+        assert_eq!(calls[0].uri, format!("/repos/o/r/statuses/{COMMIT}"));
+        calls[0].body.clone()
+    };
+
+    let pending = post(
+        "pending",
+        &[
+            "--report-url",
+            "https://review.example.workers.dev/#build=1",
+        ],
+    );
+    assert_eq!(pending["state"], "pending");
+    assert_eq!(pending["context"], "storydiff");
+    assert_eq!(
+        pending["target_url"],
+        "https://review.example.workers.dev/#build=1"
+    );
+
+    let failed = post("failed", &[]);
+    assert_eq!(failed["state"], "failure");
+
+    let passed = post("passed", &[]);
+    assert_eq!(passed["state"], "success");
 }

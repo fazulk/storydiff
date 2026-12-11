@@ -62,6 +62,12 @@ inputs:
   create-check-run:
     description: "Create a storydiff check run on the commit. Needs `checks: write`."
     default: "false"
+  commit-status:
+    description: "Post a GitHub Commit Status (`pending` while changes await review, `success` when passed or accepted, `failure` when rejected or errored). Needs `statuses: write`."
+    default: "false"
+  report-url-base:
+    description: "Hosted storydiff review dashboard base URL (e.g. `https://storydiff-review.example.workers.dev`). Links PR checks and comments straight to `#build=<id>`."
+    default: ""
   cache-store:
     description: Restore and save a local store directory with actions/cache. Ignored for s3:// stores.
     default: "true"
@@ -218,6 +224,7 @@ runs:
           pull_request)
             checked_out_sha="$(git rev-parse HEAD 2>/dev/null || printf '%s' "$PR_HEAD_SHA")"
             args+=(--pr "$PR_NUMBER" --branch "$GITHUB_HEAD_REF" --commit "$checked_out_sha")
+            [ -n "$PR_HEAD_SHA" ] && args+=(--pr-head-sha "$PR_HEAD_SHA")
             if [ "$baseline" = auto ] && [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" = true ]; then
               echo "::notice title=storydiff::Shallow checkout, so the baseline is the latest build of ${GITHUB_BASE_REF}. Check out with fetch-depth: 0 to match baselines by commit."
               baseline="branch:${GITHUB_BASE_REF}"
@@ -307,12 +314,19 @@ runs:
         S3_REGION: ${{ inputs.s3-region }}
         COMMENT_ON_PR: ${{ inputs.comment-on-pr }}
         CREATE_CHECK_RUN: ${{ inputs.create-check-run }}
+        COMMIT_STATUS: ${{ inputs.commit-status }}
+        REPORT_URL_BASE: ${{ inputs.report-url-base }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
         PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       run: |
         args=(ci github "$BUILD_ID" --store "$STORE")
-        args+=(--report-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}")
+        if [ -n "$REPORT_URL_BASE" ]; then
+          report_url="${REPORT_URL_BASE%/}/#build=${BUILD_ID}"
+        else
+          report_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+        fi
+        args+=(--report-url "$report_url")
         [ -n "$S3_ENDPOINT" ] && args+=(--s3-endpoint "$S3_ENDPOINT")
         [ -n "$S3_REGION" ] && args+=(--s3-region "$S3_REGION")
         [ -n "${GITHUB_STEP_SUMMARY:-}" ] && args+=(--summary-file "$GITHUB_STEP_SUMMARY")
@@ -322,11 +336,16 @@ runs:
           fi
           if [ "$CREATE_CHECK_RUN" = true ]; then
             args+=(--check-run)
+          fi
+          if [ "$COMMIT_STATUS" = true ]; then
+            args+=(--commit-status)
+          fi
+          if [ "$CREATE_CHECK_RUN" = true ] || [ "$COMMIT_STATUS" = true ]; then
             if [ -n "$PR_HEAD_SHA" ]; then args+=(--sha "$PR_HEAD_SHA"); fi
           fi
         fi
         if ! "$STORYDIFF" "${args[@]}"; then
-          echo "::warning title=storydiff::Could not report to GitHub. Comments need pull-requests: write, check runs need checks: write, and pull requests from forks get a read-only token."
+          echo "::warning title=storydiff::Could not report to GitHub. Comments need pull-requests: write, check runs need checks: write, commit statuses need statuses: write, and pull requests from forks get a read-only token."
         fi
 
     - name: Exit with the storydiff run code

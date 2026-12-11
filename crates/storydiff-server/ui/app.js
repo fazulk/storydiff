@@ -386,6 +386,11 @@
         }
       }
       toast(`${EVENT_VERB[decision][0].toUpperCase()}${EVENT_VERB[decision].slice(1)} ${label}`, EVENT_TONE[decision]);
+      if (result.github?.error) {
+        toast(`Saved review, but GitHub sync failed: ${result.github.error}`, 'rose');
+      } else if (result.github?.synced) {
+        toast(`GitHub PR status updated to ${result.github.state}`, 'emerald');
+      }
     } catch (error) {
       if (error.status === 401) retry = await askToken(error.message);
       else toast(error.message, 'rose');
