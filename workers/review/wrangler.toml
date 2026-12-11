@@ -13,6 +13,7 @@ bucket_name = "storydiff-demo"
 
 [vars]
 STORE_PREFIX = "ci"
+GITHUB_REPO = "fazulk/storydiff-demo"
 GITHUB_CHECK_CONTEXT = "storydiff"
 DEFAULT_REVIEWER = "web"
 READ_ONLY = "false"

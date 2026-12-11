@@ -390,6 +390,8 @@
         toast(`Saved review, but GitHub sync failed: ${result.github.error}`, 'rose');
       } else if (result.github?.synced) {
         toast(`GitHub PR status updated to ${result.github.state}`, 'emerald');
+      } else if (result.github?.skipped_reason) {
+        toast(`Saved review (GitHub sync skipped: ${result.github.skipped_reason})`, 'slate');
       }
     } catch (error) {
       if (error.status === 401) retry = await askToken(error.message);

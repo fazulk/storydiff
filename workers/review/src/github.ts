@@ -211,7 +211,10 @@ function githubHeaders(token: string): Record<string, string> {
 
 async function resolveViewerLogin(apiBase: string, token: string): Promise<string | null> {
   try {
-    const res = await fetch(`${apiBase}/user`, { headers: githubHeaders(token) });
+    const res = await fetch(`${apiBase}/user`, {
+      headers: githubHeaders(token),
+      redirect: "manual",
+    });
     if (!res.ok) return null;
     const data = (await res.json()) as { login?: string };
     return data.login || null;
@@ -229,17 +232,20 @@ async function findStickyComment(
   const viewer = await resolveViewerLogin(apiBase, token);
   for (let page = 1; ; page++) {
     const url = `${apiBase}/repos/${repo}/issues/${pr}/comments?per_page=${COMMENT_PAGE_SIZE}&page=${page}`;
-    const res = await fetch(url, { headers: githubHeaders(token) });
+    const res = await fetch(url, {
+      headers: githubHeaders(token),
+      redirect: "manual",
+    });
     if (!res.ok) {
       throw new Error(`GitHub list comments failed with HTTP ${res.status}`);
     }
     const comments = (await res.json()) as GithubComment[];
     for (const c of comments) {
-      if (!c.body?.includes(STICKY_MARKER)) continue;
-      const login = c.user?.login ?? "";
-      const isBot = c.user?.type === "Bot" || login.endsWith("[bot]");
-      const owned = viewer ? login.toLowerCase() === viewer.toLowerCase() || isBot : isBot;
-      if (owned) return c.id;
+      if (!c.body?.trimStart().startsWith(STICKY_MARKER)) continue;
+      const login = (c.user?.login ?? "").toLowerCase();
+      const isActionsBot = login === "github-actions[bot]";
+      const isViewer = viewer !== null && login === viewer.toLowerCase();
+      if (isViewer || isActionsBot) return c.id;
     }
     if (comments.length < COMMENT_PAGE_SIZE) break;
   }
@@ -249,22 +255,38 @@ async function findStickyComment(
 export async function syncBuildToGithub(options: {
   build: LoadedBuild;
   token?: string;
-  fallbackRepo?: string;
+  allowedRepo?: string;
   context: string;
   apiBase: string;
   reportUrl: string;
 }): Promise<GithubSyncResult> {
-  const { build, token, fallbackRepo, context, apiBase, reportUrl } = options;
+  const { build, token, allowedRepo, context, apiBase, reportUrl } = options;
   if (!token) {
     return { synced: false, skipped_reason: "GITHUB_TOKEN not configured" };
   }
-  const repo = build.header.git.repo || fallbackRepo || "";
-  if (!isValidRepo(repo)) {
-    return { synced: false, skipped_reason: "build has no valid GitHub repository" };
+  if (!allowedRepo || !isValidRepo(allowedRepo)) {
+    return { synced: false, skipped_reason: "GITHUB_REPO allowlist is not configured" };
   }
+  const buildRepo = build.header.git.repo;
+  if (buildRepo && buildRepo.toLowerCase() !== allowedRepo.toLowerCase()) {
+    return {
+      synced: false,
+      skipped_reason: `build repo ${buildRepo} does not match allowed GITHUB_REPO ${allowedRepo}`,
+    };
+  }
+  const repo = allowedRepo;
   const sha = build.header.git.pr_head_sha || build.header.git.commit || "";
   if (!SHA_RE.test(sha)) {
     return { synced: false, skipped_reason: "build has no valid full commit SHA" };
+  }
+  let parsedBase: URL;
+  try {
+    parsedBase = new URL(apiBase);
+  } catch {
+    return { synced: false, error: "invalid GITHUB_API_URL" };
+  }
+  if (parsedBase.protocol !== "https:" && parsedBase.protocol !== "http:") {
+    return { synced: false, error: "GITHUB_API_URL must use https:// or http://" };
   }
 
   const base = apiBase.replace(/\/+$/, "");
@@ -277,6 +299,7 @@ export async function syncBuildToGithub(options: {
     const res = await fetch(`${base}/repos/${repo}/statuses/${sha}`, {
       method: "POST",
       headers: githubHeaders(token),
+      redirect: "manual",
       body: JSON.stringify({
         state,
         context,
@@ -300,15 +323,31 @@ export async function syncBuildToGithub(options: {
     try {
       const markdown = renderPrMarkdown(build, reportUrl);
       const existingId = await findStickyComment(base, repo, pr, token);
-      const url = existingId
-        ? `${base}/repos/${repo}/issues/comments/${existingId}`
-        : `${base}/repos/${repo}/issues/${pr}/comments`;
-      const method = existingId ? "PATCH" : "POST";
-      const res = await fetch(url, {
-        method,
-        headers: githubHeaders(token),
-        body: JSON.stringify({ body: markdown }),
-      });
+      const payload = JSON.stringify({ body: markdown });
+      let res: Response;
+      if (existingId) {
+        res = await fetch(`${base}/repos/${repo}/issues/comments/${existingId}`, {
+          method: "PATCH",
+          headers: githubHeaders(token),
+          redirect: "manual",
+          body: payload,
+        });
+        if (res.status === 403 || res.status === 404) {
+          res = await fetch(`${base}/repos/${repo}/issues/${pr}/comments`, {
+            method: "POST",
+            headers: githubHeaders(token),
+            redirect: "manual",
+            body: payload,
+          });
+        }
+      } else {
+        res = await fetch(`${base}/repos/${repo}/issues/${pr}/comments`, {
+          method: "POST",
+          headers: githubHeaders(token),
+          redirect: "manual",
+          body: payload,
+        });
+      }
       if (!res.ok) {
         const text = await res.text();
         errors.push(`PR comment HTTP ${res.status}: ${text.slice(0, 200)}`);

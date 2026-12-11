@@ -97,18 +97,54 @@ interface ReviewRequest {
   comment?: string;
 }
 
+async function readBoundedBytes(request: Request, limit: number): Promise<Uint8Array> {
+  const declared = Number.parseInt(request.headers.get("content-length") ?? "", 10);
+  if (Number.isFinite(declared) && declared > limit) {
+    throw new StoreHttpError(413, "review request body is too large");
+  }
+  const body = request.body;
+  if (!body) return new Uint8Array(0);
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > limit) {
+        await reader.cancel();
+        throw new StoreHttpError(413, "review request body is too large");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+function assertWellFormed(field: string, value: string): void {
+  if (!value.isWellFormed()) {
+    throw new StoreHttpError(400, `${field} contains invalid UTF-16 surrogate code units`);
+  }
+}
+
 async function parseReviewRequest(request: Request): Promise<ReviewRequest> {
   const contentType = (request.headers.get("content-type") ?? "").split(";")[0]?.trim().toLowerCase();
   if (contentType !== "application/json") {
     throw new StoreHttpError(415, "expected Content-Type: application/json");
   }
-  const raw = await request.arrayBuffer();
-  if (raw.byteLength > MAX_BODY_BYTES) {
-    throw new StoreHttpError(413, "review request body is too large");
-  }
+  const raw = await readBoundedBytes(request, MAX_BODY_BYTES);
   let parsed: unknown;
   try {
-    parsed = JSON.parse(new TextDecoder().decode(raw));
+    parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(raw));
   } catch (err) {
     throw new StoreHttpError(400, `invalid review request JSON: ${String(err)}`);
   }
@@ -138,11 +174,22 @@ async function parseReviewRequest(request: Request): Promise<ReviewRequest> {
   if (obj.comment !== undefined && typeof obj.comment !== "string") {
     throw new StoreHttpError(400, "comment must be a string");
   }
-  if (typeof obj.reviewer === "string" && obj.reviewer.length > MAX_REVIEWER_LEN) {
-    throw new StoreHttpError(400, `reviewer is longer than ${MAX_REVIEWER_LEN} characters`);
+  if (typeof obj.reviewer === "string") {
+    assertWellFormed("reviewer", obj.reviewer);
+    if (obj.reviewer.length > MAX_REVIEWER_LEN) {
+      throw new StoreHttpError(400, `reviewer is longer than ${MAX_REVIEWER_LEN} characters`);
+    }
   }
-  if (typeof obj.comment === "string" && obj.comment.length > MAX_COMMENT_LEN) {
-    throw new StoreHttpError(400, `comment is longer than ${MAX_COMMENT_LEN} characters`);
+  if (typeof obj.comment === "string") {
+    assertWellFormed("comment", obj.comment);
+    if (obj.comment.length > MAX_COMMENT_LEN) {
+      throw new StoreHttpError(400, `comment is longer than ${MAX_COMMENT_LEN} characters`);
+    }
+  }
+  if (Array.isArray(obj.keys)) {
+    for (const key of obj.keys as string[]) {
+      assertWellFormed("keys", key);
+    }
   }
   return {
     decision,
@@ -237,7 +284,7 @@ export async function handleRequest(request: Request, env: WorkerEnv): Promise<R
 
       const accessEmail = nonEmpty(request.headers.get("cf-access-authenticated-user-email") ?? undefined);
       const reviewerName =
-        nonEmpty(body.reviewer) ?? accessEmail ?? nonEmpty(env.DEFAULT_REVIEWER) ?? "web";
+        accessEmail ?? nonEmpty(body.reviewer) ?? nonEmpty(env.DEFAULT_REVIEWER) ?? "web";
       const outcome = await store.appendReview(
         id,
         body.decision,
@@ -246,12 +293,22 @@ export async function handleRequest(request: Request, env: WorkerEnv): Promise<R
         nonEmpty(body.comment),
       );
 
-      const publicOrigin = (env.PUBLIC_URL || url.origin).replace(/\/+$/, "");
-      const reportUrl = `${publicOrigin}/#build=${outcome.build.header.id}`;
+      let reportOrigin = url.origin;
+      if (env.PUBLIC_URL) {
+        try {
+          const parsedPublic = new URL(env.PUBLIC_URL);
+          if (parsedPublic.protocol === "https:" || parsedPublic.protocol === "http:") {
+            reportOrigin = parsedPublic.origin;
+          }
+        } catch {
+          // Fall back to request origin when PUBLIC_URL is malformed.
+        }
+      }
+      const reportUrl = `${reportOrigin}/#build=${outcome.build.header.id}`;
       const github = await syncBuildToGithub({
         build: outcome.build,
         token: env.GITHUB_TOKEN,
-        fallbackRepo: env.GITHUB_REPO,
+        allowedRepo: env.GITHUB_REPO,
         context: env.GITHUB_CHECK_CONTEXT || "storydiff",
         apiBase: env.GITHUB_API_URL || "https://api.github.com",
         reportUrl,

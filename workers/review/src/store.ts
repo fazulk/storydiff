@@ -1,4 +1,4 @@
-import { SCHEMA_VERSION, buildStatus, computeSummary } from "./fold.ts";
+import { SCHEMA_VERSION, buildStatus } from "./fold.ts";
 import type {
   BuildHeader,
   BuildSummary,
@@ -115,9 +115,23 @@ export class R2Store {
         .filter((k) => k.endsWith(".json"))
         .map((k) => this.getJson<ShardResult>(k)),
     );
-    const shards = shardResults
-      .filter((s): s is ShardResult => s !== null && s.build === buildId)
-      .sort((a, b) => a.index - b.index);
+    const byIndex = new Map<number, ShardResult>();
+    for (const shard of shardResults) {
+      if (
+        shard !== null &&
+        shard.build === buildId &&
+        shard.count === header.shard_count &&
+        Number.isInteger(shard.index) &&
+        shard.index >= 0 &&
+        shard.index < header.shard_count &&
+        !byIndex.has(shard.index)
+      ) {
+        byIndex.set(shard.index, shard);
+      }
+    }
+    const shards = [...byIndex.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([, s]) => s);
 
     if (summary && shards.length !== header.shard_count) {
       throw new StoreHttpError(500, `build ${buildId} is missing shard files`);
@@ -134,14 +148,14 @@ export class R2Store {
 
     const rows: SnapshotResult[] = [];
     for (const shard of shards) {
-      if (shard.count === header.shard_count && shard.index < shard.count) {
-        rows.push(...shard.rows);
-      }
+      rows.push(...shard.rows);
     }
     rows.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
 
-    const effectiveSummary = summary ?? computeSummary(header, shards);
-    const status = buildStatus(effectiveSummary, rows, reviews, header.accept_policy);
+    // Match storydiff-store: an unfinalized build without summary.json is always incomplete.
+    const status = summary
+      ? buildStatus(summary, rows, reviews, header.accept_policy)
+      : "incomplete";
 
     return {
       header,

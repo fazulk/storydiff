@@ -239,6 +239,7 @@ test("POST /api/builds/:id/reviews fails closed without token, enforces CSRF, wr
     STORE_PREFIX: "ci",
     REVIEW_API_TOKEN: REVIEW_TOKEN,
     GITHUB_TOKEN: GH_TOKEN,
+    GITHUB_REPO: "fazulk/storydiff-demo",
     GITHUB_CHECK_CONTEXT: "storydiff",
   };
 
@@ -378,4 +379,62 @@ test("POST /api/builds/:id/reviews fails closed without token, enforces CSRF, wr
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test("rejects unfinalized builds as incomplete, rejects lone surrogates, and enforces GITHUB_REPO allowlist", async () => {
+  const bucket = seedPendingBucket();
+  // Remove summary.json -> build is unfinalized and must stay incomplete even with all shards present
+  bucket.objects.delete(`ci/builds/${BUILD_ID}/summary.json`);
+  const env = {
+    BUCKET: bucket,
+    STORE_PREFIX: "ci",
+    REVIEW_API_TOKEN: REVIEW_TOKEN,
+    GITHUB_TOKEN: GH_TOKEN,
+    GITHUB_REPO: "fazulk/other-repo",
+  };
+
+  const detailRes = await handleRequest(
+    new Request(`https://review.example.workers.dev/api/builds/${BUILD_ID}`),
+    env,
+  );
+  const detail = await detailRes.json();
+  assert.equal(detail.complete, false);
+  assert.equal(detail.status, "incomplete");
+
+  // Lone UTF-16 surrogate in comment must be rejected with 400
+  const badUtfRes = await handleRequest(
+    new Request(`https://review.example.workers.dev/api/builds/${BUILD_ID}/reviews`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Storydiff-Request": "1",
+        Authorization: `Bearer ${REVIEW_TOKEN}`,
+      },
+      body: `{"decision":"accept","keys":["components-button--primary@default@chromium"],"comment":"bad \\uD800 surrogate"}`,
+    }),
+    env,
+  );
+  assert.equal(badUtfRes.status, 400);
+
+  // Build repo mismatch against GITHUB_REPO allowlist skips GitHub sync without making network calls
+  const mismatchRes = await handleRequest(
+    new Request(`https://review.example.workers.dev/api/builds/${BUILD_ID}/reviews`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Storydiff-Request": "1",
+        Authorization: `Bearer ${REVIEW_TOKEN}`,
+      },
+      body: JSON.stringify({
+        decision: "accept",
+        keys: ["components-button--primary@default@chromium"],
+      }),
+    }),
+    env,
+  );
+  assert.equal(mismatchRes.status, 201);
+  const mismatch = await mismatchRes.json();
+  assert.equal(mismatch.build.status, "incomplete");
+  assert.equal(mismatch.github.synced, false);
+  assert.ok(mismatch.github.skipped_reason.includes("does not match allowed GITHUB_REPO"));
 });

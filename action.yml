@@ -322,7 +322,17 @@ runs:
       run: |
         args=(ci github "$BUILD_ID" --store "$STORE")
         if [ -n "$REPORT_URL_BASE" ]; then
-          report_url="${REPORT_URL_BASE%/}/#build=${BUILD_ID}"
+          case "$REPORT_URL_BASE" in
+            https://*|http://*)
+              base_clean="${REPORT_URL_BASE%%#*}"
+              base_clean="${base_clean%%\?*}"
+              report_url="${base_clean%/}/#build=${BUILD_ID}"
+              ;;
+            *)
+              echo "::error title=storydiff::report-url-base must start with https:// or http://"
+              exit 3
+              ;;
+          esac
         else
           report_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
         fi
@@ -330,6 +340,9 @@ runs:
         [ -n "$S3_ENDPOINT" ] && args+=(--s3-endpoint "$S3_ENDPOINT")
         [ -n "$S3_REGION" ] && args+=(--s3-region "$S3_REGION")
         [ -n "${GITHUB_STEP_SUMMARY:-}" ] && args+=(--summary-file "$GITHUB_STEP_SUMMARY")
+        if [ "$CREATE_CHECK_RUN" = true ] && [ "$COMMIT_STATUS" = true ]; then
+          echo "::warning title=storydiff::Both create-check-run and commit-status are enabled with the same check name. Disable create-check-run when using commit-status with a hosted review dashboard so accepted PRs are not blocked by a completed failed check run."
+        fi
         if [ -n "$GITHUB_TOKEN" ]; then
           if [ -n "$PR_NUMBER" ] && [ "$COMMENT_ON_PR" = true ]; then
             args+=(--post-comment)

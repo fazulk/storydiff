@@ -26,7 +26,7 @@ use crate::args::{
     StoreArgs, StoreTarget, StoriesArgs,
 };
 use crate::github::{
-    GithubClient, GithubError, Repo, check_run_body, commit_status_body, render_pr_markdown,
+    GithubClient, GithubError, check_run_body, commit_status_body, render_pr_markdown,
 };
 
 struct Failure {
@@ -611,21 +611,11 @@ async fn ci_github_cmd(args: CiGithubArgs) -> Result<(), Failure> {
     let id = resolve_build(&store, args.build).await?;
     let build = show_build(&store, &id).await?;
     let client = if let Some(token) = token {
-        let repo = match args.repo {
-            Some(repo) => repo,
-            None => build
-                .header
-                .git
-                .repo
-                .as_deref()
-                .ok_or_else(|| {
-                    Failure::usage(
-                        "--post-comment, --check-run, and --commit-status need --repo or GITHUB_REPOSITORY",
-                    )
-                })?
-                .parse::<Repo>()
-                .map_err(Failure::usage)?,
-        };
+        let repo = args.repo.ok_or_else(|| {
+            Failure::usage(
+                "--post-comment, --check-run, and --commit-status need --repo or GITHUB_REPOSITORY",
+            )
+        })?;
         Some(GithubClient::new(&args.api_base, repo, token)?)
     } else {
         None
